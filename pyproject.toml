@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swinus-rhythms"
+version = "0.2.0"
+description = "General human ECG/PPG & Blood Pressure estimation and multi-horizon hemodynamic forecasting (with porcine surgical transfer)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+forecast = [
+    "torch>=2.5",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.25",
+]
+ingest = [
+    "vitaldb>=1.5",
+    "wfdb>=4.1",
+    "h5py>=3.10",
+    "pyarrow>=15.0",
+]
+edge = [
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
