@@ -115,10 +115,13 @@ def export_ham_wav14l_model(
     name: str,
     out_bin: Path,
     ref_dir: Path | None = None,
+    ref_prefix: str = "ham_wav14l",
 ) -> dict[str, Any]:
-    skip = {"ac_lags", "ac_lag_idx", "ac_ch_sqrt_w", "t_hor_grid"}
+    skip = {"ac_lags", "ac_lag_idx", "ac_ch_sqrt_w", "t_hor_grid", "t_hor_grid_f"}
     sd = model.cpu().eval().state_dict()
     specs, deq = _quantize_state_fp16(sd, skip_keys=skip)
+    pv = getattr(model, "prior_version", "v2")
+    magic = b"SWW3" if pv == "v3" else b"SWW2"
     cfg = {
         "name": name,
         "ctx_n": int(model.ctx_n),
@@ -127,22 +130,24 @@ def export_ham_wav14l_model(
         "d_model": int(model.enc_blocks[0].ln1.normalized_shape[0]),
         "depth": int(len(model.enc_blocks)),
         "n_heads": int(model.n_heads),
+        "prior_version": pv,
     }
-    _write_bin(out_bin, b"SWW2", cfg, specs)
+    _write_bin(out_bin, magic, cfg, specs)
 
-    info: dict[str, Any] = {"bin_mb": round(out_bin.stat().st_size / 1e6, 2), "cfg": cfg}
+    info: dict[str, Any] = {"bin_mb": round(out_bin.stat().st_size / 1e6, 2), "magic": magic.decode(), "cfg": cfg}
     if ref_dir is not None:
         ref_dir.mkdir(parents=True, exist_ok=True)
         mq = SwinusHAMWav14LModel(
             ctx_n=cfg["ctx_n"], hor_n=cfg["hor_n"], patch_len=cfg["patch_len"],
-            d_model=cfg["d_model"], depth=cfg["depth"], n_heads=cfg["n_heads"], drop=0.0,
+            d_model=cfg["d_model"], depth=cfg["depth"], n_heads=cfg["n_heads"],
+            drop=0.0, prior_version=pv,
         ).eval()
         mq.load_state_dict(deq, strict=True)
         rng = np.random.default_rng(2027)
         ctx_s = cfg["ctx_n"] // 125
-        # Periodic synthetic cardiac waveform (RR=96 samples = 78 bpm) + noise so causal_beat_extrapolate locks crisply!
+        # Periodic synthetic cardiac waveform (RR=96.4 samples = 77.8 bpm) + baseline drift so v3 sub-sample lock shines!
         t_idx = np.arange(cfg["ctx_n"], dtype=np.float32)
-        base_beat = np.sin(2.0 * np.pi * t_idx / 96.0) + 0.5 * np.cos(4.0 * np.pi * t_idx / 96.0)
+        base_beat = np.sin(2.0 * np.pi * t_idx / 96.4) + 0.5 * np.cos(4.0 * np.pi * t_idx / 96.4) + 0.15 * np.sin(2.0 * np.pi * t_idx / 500.0)
         cw = (0.7 * base_beat[None, :] + rng.normal(0, 0.15, (N_WAV_CH, cfg["ctx_n"]))).astype(np.float32)
         co = np.ones((N_WAV_CH, cfg["ctx_n"]), dtype=np.float32)
         co[6:12, : cfg["ctx_n"] // 2] = 0.0  # exercise right-aligned variable-context & missing leads!
@@ -167,8 +172,8 @@ def export_ham_wav14l_model(
         info["fp16_vs_fp32_max_abs"] = round(float((oq[0] - of[0]).abs().max().item()), 5)
         inp = np.concatenate([cw.ravel(), co.ravel(), sc.ravel(), so.ravel(), mp, av]).astype(np.float32)
         out = np.concatenate([t.numpy().ravel() for t in oq]).astype(np.float32)
-        inp.tofile(ref_dir / "ham_wav14l_in.f32")
-        out.tofile(ref_dir / "ham_wav14l_out.f32")
+        inp.tofile(ref_dir / f"{ref_prefix}_in.f32")
+        out.tofile(ref_dir / f"{ref_prefix}_out.f32")
     return info
 
 
@@ -192,14 +197,23 @@ def main() -> None:
         it = export_ham_trend_model(mt, "ham-trend-smoke", args.smoke_refs_dir / "ham_trend_ref.bin", cuff_interval=15, ref_dir=args.smoke_refs_dir)
         print("SMOKE TREND:", json.dumps(it), flush=True)
 
-        mw = SwinusHAMWav14LModel(ctx_n=1000, hor_n=250, patch_len=25, d_model=64, depth=2, n_heads=4, drop=0.0).eval()
+        mw = SwinusHAMWav14LModel(ctx_n=1000, hor_n=250, patch_len=25, d_model=64, depth=2, n_heads=4, drop=0.0, prior_version="v2").eval()
         with torch.no_grad():
             mw.ref_out.weight.normal_(0.0, 0.03)
             mw.ref_out.bias.normal_(0.0, 0.03)
             mw.vit_head[-1].weight.normal_(0.0, 0.03)
             mw.vit_head[-1].bias.normal_(0.0, 0.03)
-        iw = export_ham_wav14l_model(mw, "ham-wav14l-smoke", args.smoke_refs_dir / "ham_wav14l_ref.bin", ref_dir=args.smoke_refs_dir)
-        print("SMOKE WAV14L:", json.dumps(iw), flush=True)
+        iw = export_ham_wav14l_model(mw, "ham-wav14l-smoke", args.smoke_refs_dir / "ham_wav14l_ref.bin", ref_dir=args.smoke_refs_dir, ref_prefix="ham_wav14l")
+        print("SMOKE WAV14L SWW2:", json.dumps(iw), flush=True)
+
+        mw3 = SwinusHAMWav14LModel(ctx_n=1000, hor_n=250, patch_len=25, d_model=64, depth=2, n_heads=4, drop=0.0, prior_version="v3").eval()
+        with torch.no_grad():
+            mw3.ref_out.weight.normal_(0.0, 0.03)
+            mw3.ref_out.bias.normal_(0.0, 0.03)
+            mw3.vit_head[-1].weight.normal_(0.0, 0.03)
+            mw3.vit_head[-1].bias.normal_(0.0, 0.03)
+        iw3 = export_ham_wav14l_model(mw3, "ham-wav14l-v3-smoke", args.smoke_refs_dir / "ham_wav14l_v3_ref.bin", ref_dir=args.smoke_refs_dir, ref_prefix="ham_wav14l_v3")
+        print("SMOKE WAV14L SWW3:", json.dumps(iw3), flush=True)
 
     if args.trend_ckpt is not None:
         ck = torch.load(args.trend_ckpt, map_location="cpu", weights_only=False)
@@ -220,6 +234,7 @@ def main() -> None:
         c = ck["config"]
         m = SwinusHAMWav14LModel(
             d_model=int(c["d_model"]), depth=int(c["depth"]), n_heads=int(c["n_heads"]), drop=0.0,
+            prior_version=str(c.get("prior_version", "v2")),
         ).eval()
         m.load_state_dict(ck["state_dict"], strict=True)
         info = export_ham_wav14l_model(

@@ -50,5 +50,6 @@ fi
   --eval-every "${SWINUS_EVAL_EVERY:-1500}" \
   --lr "${SWINUS_LR:-6e-4}" \
   --optimizer "${SWINUS_OPT:-cautious_normuon}" \
+  --prior-version "${SWINUS_PRIOR_VERSION:-v3}" \
   --seed "${SWINUS_SEED:-2026}" \
   "${EXTRA[@]}"

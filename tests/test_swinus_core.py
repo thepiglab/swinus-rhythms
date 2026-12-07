@@ -564,8 +564,8 @@ class BaselinesAndLeakageTests(unittest.TestCase):
         self.assertTrue(np.allclose(sd14[:12], sd14[0]))
         np.testing.assert_allclose(cn14[2], cn14[1] - cn14[0], atol=1e-4)
 
-        # Verify SwinusHAMWav14LModel forward/backward + non-crossing + SBP>MAP>DBP + ONNX export!
-        w14 = _hw.SwinusHAMWav14LModel(d_model=64, depth=2, n_heads=4, drop=0.0).eval()
+        # Verify SwinusHAMWav14LModel v3 (sub-sample lag + Fourier phase) & v2 backward compat!
+        w14 = _hw.SwinusHAMWav14LModel(d_model=64, depth=2, n_heads=4, drop=0.0, prior_version="v3").eval()
         wb = {
             "ctx_wav": torch.randn(2, 14, 3000),
             "ctx_obs": torch.ones(2, 14, 3000),
@@ -578,16 +578,22 @@ class BaselinesAndLeakageTests(unittest.TestCase):
             "y_vit": torch.full((2, 6, 4), 80.0),
             "y_vit_m": torch.ones(2, 6, 4),
         }
-        # Verify causal_beat_extrapolate locks exact beat period (96 samples = 78.1 bpm) & silences all-zero input!
+        # Verify v3 causal_beat_extrapolate locks sub-sample beat period (96.4 samples) even with baseline wander, & silences zero input!
         t_syn = torch.arange(3000, dtype=torch.float32)
-        wave_syn = (torch.sin(2.0 * math.pi * t_syn / 96.0) + 0.4 * torch.cos(4.0 * math.pi * t_syn / 96.0)).view(1, 1, 3000).expand(1, 14, 3000).clone()
-        pw, pv, bm = w14.causal_beat_extrapolate(wave_syn, torch.ones_like(wave_syn))
-        est_lag = round(float(bm[0, 0].item()) * 40.0 + 100.0)
-        self.assertLessEqual(abs(est_lag - 96), 1)
+        wave_syn = (torch.sin(2.0 * math.pi * t_syn / 96.4) + 0.4 * torch.cos(4.0 * math.pi * t_syn / 96.4) + 0.25 * torch.sin(2.0 * math.pi * t_syn / 600.0)).view(1, 1, 3000).expand(1, 14, 3000).clone()
+        pw, pv, bm, pf = w14.causal_beat_extrapolate(wave_syn, torch.ones_like(wave_syn))
+        est_lag = float(bm[0, 0].item()) * 40.0 + 100.0
+        self.assertLess(abs(est_lag - 96.4), 0.35)
         self.assertGreater(float(bm[0, 1].item()), 0.90)
-        pw0, pv0, bm0 = w14.causal_beat_extrapolate(torch.zeros_like(wave_syn), torch.ones_like(wave_syn))
+        self.assertEqual(tuple(pf.shape), (1, 4, 750))
+        pw0, pv0, bm0, pf0 = w14.causal_beat_extrapolate(torch.zeros_like(wave_syn), torch.ones_like(wave_syn))
         self.assertEqual(float(bm0[0, 1].item()), 0.0)
         self.assertEqual(float(pw0.abs().max().item()), 0.0)
+        self.assertEqual(float(pf0.abs().max().item()), 0.0)
+        # Also verify v2 backward compatibility
+        w14_v2 = _hw.SwinusHAMWav14LModel(d_model=64, depth=2, n_heads=4, drop=0.0, prior_version="v2").eval()
+        wo2 = w14_v2(wb)
+        self.assertEqual(tuple(wo2["fut_wav_q3"].shape), (2, 14, 750, 3))
 
         # Verify _safe_nan_to_num zeroes NaN gradients in backward (prevents NaN weight poisoning!)
         x_nan = torch.tensor([1.0, float("nan"), 3.0], requires_grad=True)

@@ -63,17 +63,12 @@ fn parity_ham_trend_matches_pytorch() {
     assert!(max_diff < 1e-3, "HAM-Trend parity drift too large: {max_diff}");
 }
 
-#[test]
-fn parity_ham_wav14l_matches_pytorch() {
-    let dir = Path::new("tests/refs");
-    let bin_p = dir.join("ham_wav14l_ref.bin");
-    if !bin_p.exists() {
-        eprintln!("Skipping parity_ham_wav14l_matches_pytorch (run export_ham_wasm.py --smoke-refs-dir first)");
-        return;
-    }
-    let m = HamWav14Model::from_bytes(&fs::read(&bin_p).unwrap()).unwrap();
-    let inp = read_f32s(&dir.join("ham_wav14l_in.f32"));
-    let exp = read_f32s(&dir.join("ham_wav14l_out.f32"));
+fn verify_wav14l_fixture(bin_p: &Path, in_p: &Path, out_p: &Path, label: &str) {
+    let t0 = std::time::Instant::now();
+    let m = HamWav14Model::from_bytes(&fs::read(bin_p).unwrap()).unwrap();
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let inp = read_f32s(in_p);
+    let exp = read_f32s(out_p);
 
     let ctx_n = m.cfg.ctx_n;
     let ctx_s = ctx_n / 125;
@@ -90,7 +85,9 @@ fn parity_ham_wav14l_matches_pytorch() {
     off += N_WAV_CH;
     let av: [f32; 5] = inp[off..off + 5].try_into().unwrap();
 
+    let t1 = std::time::Instant::now();
     let o = m.forward(cw, co, sc, so, &mp, &av);
+    let run_ms = t1.elapsed().as_secs_f64() * 1e3;
     let mut got = Vec::new();
     got.extend_from_slice(&o.fut_wav_q3);
     got.extend_from_slice(&o.map_q3);
@@ -110,10 +107,44 @@ fn parity_ham_wav14l_matches_pytorch() {
         }
     }
     println!(
-        "[PARITY HAM-Wav-14L SWW2] len={} max_abs_diff={:.6} (at idx {}: got={} exp={})",
-        got.len(), max_diff, worst_i, got[worst_i], exp[worst_i]
+        "[PARITY {label}] len={} max_abs_diff={:.6} (at idx {}: got={} exp={}) | load={:.1}ms infer={:.1}ms",
+        got.len(), max_diff, worst_i, got[worst_i], exp[worst_i], load_ms, run_ms
     );
-    assert!(max_diff < 1e-3, "HAM-Wav-14L parity drift too large: {max_diff}");
+    assert!(max_diff < 1e-3, "{label} parity drift too large: {max_diff}");
+}
+
+#[test]
+fn parity_ham_wav14l_matches_pytorch() {
+    let dir = Path::new("tests/refs");
+    let bin_p = dir.join("ham_wav14l_ref.bin");
+    if bin_p.exists() {
+        verify_wav14l_fixture(
+            &bin_p,
+            &dir.join("ham_wav14l_in.f32"),
+            &dir.join("ham_wav14l_out.f32"),
+            "HAM-Wav-14L SWW2",
+        );
+    }
+    let bin_v3 = dir.join("ham_wav14l_v3_ref.bin");
+    if bin_v3.exists() {
+        verify_wav14l_fixture(
+            &bin_v3,
+            &dir.join("ham_wav14l_v3_in.f32"),
+            &dir.join("ham_wav14l_v3_out.f32"),
+            "HAM-Wav-14L SWW3",
+        );
+    }
+    if let Ok(ext_dir) = std::env::var("SWINUS_VERIFY_WAV14L_DIR") {
+        let ed = Path::new(&ext_dir);
+        let bin_name = std::env::var("SWINUS_VERIFY_WAV14L_BIN")
+            .unwrap_or_else(|_| "swinus-ham-wav14l-14m-edge-v2.bin".to_string());
+        verify_wav14l_fixture(
+            &ed.join(bin_name),
+            &ed.join("ham_wav14l_in.f32"),
+            &ed.join("ham_wav14l_out.f32"),
+            "REAL TRAINED HAM-Wav-14L",
+        );
+    }
 }
 
 #[test]

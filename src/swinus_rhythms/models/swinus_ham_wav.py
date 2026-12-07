@@ -507,14 +507,24 @@ class HAMCrossAttnBlock(nn.Module):
 
 
 class SwinusHAMWav14LModel(nn.Module):
-    """`SwinusHAMWav14L-v2`: 14-Channel (`12-Lead ECG + PPG + ABP`) Any-Subset Forecaster + Causal Beat-Phase Prior.
+    """`SwinusHAMWav14L` (`v2`/`v3`): 14-Channel (`12-Lead ECG + PPG + ABP`) Any-Subset Forecaster + Causal Beat-Phase Prior.
 
-    100% pure standard ops (ONNX opset-17 & pure Rust-WASM native).
+    `v3` upgrades the causal prior with:
+      1. Per-channel masked mean removal over the tail (removes respiratory baseline wander).
+      2. QRS-derivative weighted ECG autocorrelation (`LAG_MIN=38..LAG_MAX=185`, ~40.5..197 bpm).
+      3. Parabolic sub-sample RR lag interpolation (`±0.4 ms` beat-period precision) + fractional-sample 2-beat resampling.
+      4. 4 strictly causal cardiac-cycle Fourier phase channels `[sin(2πt/L*), cos(2πt/L*), sin(4πt/L*), cos(4πt/L*)] * conf`
+         fed into both `prior_stem` and the 125 Hz dilated cross-channel refiner (`ref_in`), giving masked leads
+         (`1L/2L/6L -> 12L`) and cuffless ABP exact sub-millisecond cardiac phase conditioning at every sample!
+
+    100% pure standard ops (ONNX opset-17 & pure Rust-WASM `SWW2`/`SWW3` native).
     """
 
-    LAG_MIN: int = 44   # ~170.5 bpm @ 125 Hz
-    LAG_MAX: int = 175  # ~42.9 bpm @ 125 Hz
-    AC_WIN: int = 280   # 2.24s causal autocorrelation reference window
+    LAG_MIN_V2: int = 44   # ~170.5 bpm @ 125 Hz
+    LAG_MAX_V2: int = 175  # ~42.9 bpm @ 125 Hz
+    LAG_MIN_V3: int = 38   # ~197.4 bpm @ 125 Hz
+    LAG_MAX_V3: int = 185  # ~40.5 bpm @ 125 Hz
+    AC_WIN: int = 280      # 2.24s causal autocorrelation reference window
 
     def __init__(
         self,
@@ -525,8 +535,15 @@ class SwinusHAMWav14LModel(nn.Module):
         depth: int = 8,
         n_heads: int = 8,
         drop: float = 0.08,
+        prior_version: str = "v3",
     ):
         super().__init__()
+        if prior_version not in ("v2", "v3"):
+            raise ValueError(f"Unsupported prior_version={prior_version!r} (expected 'v2' or 'v3')")
+        self.prior_version = prior_version
+        self.lag_min = self.LAG_MIN_V3 if prior_version == "v3" else self.LAG_MIN_V2
+        self.lag_max = self.LAG_MAX_V3 if prior_version == "v3" else self.LAG_MAX_V2
+        self.n_phase_ch = 4 if prior_version == "v3" else 0
         self.ctx_n = ctx_n
         self.hor_n = hor_n
         self.patch_len = patch_len
@@ -535,11 +552,11 @@ class SwinusHAMWav14LModel(nn.Module):
         self.n_hor_p = hor_n // patch_len  # 30 patches (6s @ 200ms)
         self.hor_s = hor_n // 125
 
-        # Precomputed lag index table [132, 280] inside the causal last 455 samples (ONNX Gather-native!)
-        tail_len = self.AC_WIN + self.LAG_MAX  # 455
-        lags = torch.arange(self.LAG_MIN, self.LAG_MAX + 1, dtype=torch.long)  # [132]
-        t_ref = torch.arange(tail_len - self.AC_WIN, tail_len, dtype=torch.long)  # [280]
-        lag_idx = t_ref.unsqueeze(0) - lags.unsqueeze(1)  # [132, 280]
+        # Precomputed lag index table [n_lags, 280] inside the causal tail (ONNX Gather-native!)
+        tail_len = self.AC_WIN + self.lag_max
+        lags = torch.arange(self.lag_min, self.lag_max + 1, dtype=torch.long)
+        t_ref = torch.arange(tail_len - self.AC_WIN, tail_len, dtype=torch.long)
+        lag_idx = t_ref.unsqueeze(0) - lags.unsqueeze(1)
         self.register_buffer("ac_lags", lags)
         self.register_buffer("ac_lag_idx", lag_idx)
         ac_w = torch.ones(N_WAV_CH, dtype=torch.float32)
@@ -547,6 +564,7 @@ class SwinusHAMWav14LModel(nn.Module):
         ac_w[13] = 1.2
         self.register_buffer("ac_ch_sqrt_w", torch.sqrt(ac_w).view(1, N_WAV_CH, 1))
         self.register_buffer("t_hor_grid", torch.arange(hor_n, dtype=torch.long).view(1, hor_n))
+        self.register_buffer("t_hor_grid_f", torch.arange(hor_n, dtype=torch.float32).view(1, hor_n))
 
         # Multi-scale causal 125 Hz stem over 14 waveforms + 14 obs masks = 28 channels
         c_stem = 48
@@ -562,7 +580,7 @@ class SwinusHAMWav14LModel(nn.Module):
         self.enc_norm = nn.LayerNorm(d_model)
 
         # Phase-locked future prior patch encoder + 2-layer interleaved Cross+Self Decoder!
-        self.prior_stem = nn.Conv1d(2 * N_WAV_CH, d_model, kernel_size=patch_len, stride=patch_len)
+        self.prior_stem = nn.Conv1d(2 * N_WAV_CH + self.n_phase_ch, d_model, kernel_size=patch_len, stride=patch_len)
         self.fut_queries = nn.Parameter(torch.randn(1, self.n_hor_p, d_model) * 0.02)
         self.dec_xblocks = nn.ModuleList([HAMCrossAttnBlock(d_model, n_heads, drop=drop) for _ in range(2)])
         self.dec_blocks = nn.ModuleList([HAMTransformerBlock(d_model, n_heads, drop=drop) for _ in range(max(1, depth // 4))])
@@ -571,7 +589,7 @@ class SwinusHAMWav14LModel(nn.Module):
         # Joint 14-channel waveform head + 110-sample dilated phase-locked cross-channel refiner!
         self.wav_patch_head = nn.Linear(d_model, N_WAV_CH * patch_len * 3)
         c_ref = 96
-        self.ref_in = nn.Conv1d(N_WAV_CH * 5, c_ref, kernel_size=7, padding=3)
+        self.ref_in = nn.Conv1d(N_WAV_CH * 5 + self.n_phase_ch, c_ref, kernel_size=7, padding=3)
         self.ref_d3 = nn.Conv1d(c_ref, c_ref, kernel_size=7, padding=9, dilation=3)
         self.ref_d9 = nn.Conv1d(c_ref, c_ref, kernel_size=7, padding=27, dilation=9)
         self.ref_out = nn.Conv1d(c_ref, N_WAV_CH * 3, kernel_size=5, padding=2)
@@ -592,55 +610,123 @@ class SwinusHAMWav14LModel(nn.Module):
         nn.init.zeros_(self.vit_head[-1].bias)
 
     @torch.no_grad()
-    def causal_beat_extrapolate(self, ctx_wav: Tensor, ctx_obs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Strictly causal autocorrelation beat-period estimation + 3-beat periodic template continuation.
+    def causal_beat_extrapolate(self, ctx_wav: Tensor, ctx_obs: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Strictly causal autocorrelation beat-period estimation + periodic template continuation.
 
         Returns:
           prior_wav:   [B, 14, hor_n] (periodic continuation on observed channels, 0 on masked channels)
           prior_valid: [B, 14]        (1 where observed channel has valid periodic template, else 0)
           beat_meta:   [B, 2]         ([(L* - 100)/40, conf])
+          phase_feat:  [B, n_phase_ch, hor_n] (4 causal Fourier harmonics in v3, 0-ch in v2)
         """
         B, C, T = ctx_wav.shape
-        tail_len = self.AC_WIN + self.LAG_MAX  # 455
+        tail_len = self.AC_WIN + self.lag_max
         cw = ctx_wav.float()
         co = ctx_obs.float()
-        tail = cw[:, :, T - tail_len :] * co[:, :, T - tail_len :] * self.ac_ch_sqrt_w  # [B, 14, 455]
+        raw_tail = cw[:, :, T - tail_len :]
+        mask_tail = co[:, :, T - tail_len :]
+
+        if self.prior_version == "v3":
+            # 1. Per-channel masked mean removal over tail (kills respiratory baseline wander!)
+            cnt = mask_tail.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            mu = (raw_tail * mask_tail).sum(dim=-1, keepdim=True) / cnt
+            sig = (raw_tail - mu) * mask_tail
+            # 2. QRS-derivative emphasis on ECG leads 0..11 (keeps PPG/ABP smooth morphology intact)
+            dsig_ecg = torch.cat(
+                [
+                    torch.zeros_like(sig[:, :12, :1]),
+                    (sig[:, :12, 1:] - sig[:, :12, :-1]) * mask_tail[:, :12, 1:] * mask_tail[:, :12, :-1],
+                ],
+                dim=-1,
+            )
+            sig_ac = torch.cat([0.45 * sig[:, :12, :] + 1.50 * dsig_ecg, sig[:, 12:, :]], dim=1)
+            tail = sig_ac * self.ac_ch_sqrt_w
+        else:
+            tail = raw_tail * mask_tail * self.ac_ch_sqrt_w
+
         ref = tail[:, :, tail_len - self.AC_WIN :]  # [B, 14, 280]
         ref_e = (ref * ref).sum(dim=(1, 2))  # [B]
 
-        # Gather all 132 lagged windows in one ONNX-native index op: [B, 14, 132, 280]
+        # Gather all lagged windows in one ONNX-native index op: [B, 14, n_lags, 280]
         shf = tail[:, :, self.ac_lag_idx]
-        dot = (shf * ref.unsqueeze(2)).sum(dim=(1, 3))  # [B, 132]
-        shf_e = (shf * shf).sum(dim=(1, 3))  # [B, 132]
+        dot = (shf * ref.unsqueeze(2)).sum(dim=(1, 3))  # [B, n_lags]
+        shf_e = (shf * shf).sum(dim=(1, 3))  # [B, n_lags]
         denom = torch.sqrt(ref_e.unsqueeze(1) * shf_e).clamp_min(1e-5)
-        r_ac = dot / denom  # [B, 132]
+        r_ac = dot / denom  # [B, n_lags]
 
         # Tiny fundamental-period tie-breaker so R(RR) == R(2*RR) picks true 1-beat period RR!
-        r_eff = r_ac - 0.0005 * (self.ac_lags.float().unsqueeze(0) - float(self.LAG_MIN))
+        r_eff = r_ac - 0.0005 * (self.ac_lags.float().unsqueeze(0) - float(self.lag_min))
         best_i = torch.argmax(r_eff, dim=-1)  # [B]
         best_lag = self.ac_lags[best_i]  # [B]
         conf = torch.gather(r_ac, 1, best_i.unsqueeze(1)).squeeze(1).clamp(0.0, 1.0)
         # Zero out confidence if tail energy is essentially flat/zero (e.g., zero/prior_only control!)
         conf = torch.where(ref_e > 1e-2, conf, torch.zeros_like(conf))
 
-        # Build strictly causal 3-beat exponentially-weighted periodic continuation (0.55 / 0.30 / 0.15)
-        L_b = best_lag.unsqueeze(1)  # [B, 1]
-        phase = torch.remainder(self.t_hor_grid, L_b)  # [B, hor_n]
-        idx1 = (T - L_b + phase).clamp(0, T - 1).unsqueeze(1).expand(B, C, self.hor_n)
-        idx2 = (T - 2 * L_b + phase).clamp(0, T - 1).unsqueeze(1).expand(B, C, self.hor_n)
-        idx3 = (T - 3 * L_b + phase).clamp(0, T - 1).unsqueeze(1).expand(B, C, self.hor_n)
-        v1, m1 = torch.gather(cw, 2, idx1), torch.gather(co, 2, idx1)
-        v2, m2 = torch.gather(cw, 2, idx2), torch.gather(co, 2, idx2)
-        v3, m3 = torch.gather(cw, 2, idx3), torch.gather(co, 2, idx3)
-        num = 0.55 * v1 * m1 + 0.30 * v2 * m2 + 0.15 * v3 * m3
-        den = 0.55 * m1 + 0.30 * m2 + 0.15 * m3
-        prior_wav = torch.where(den > 0.10, num / den.clamp_min(1e-5), torch.zeros_like(num))
-
         ch_tail_ok = (co[:, :, T - 350 :].mean(dim=-1) > 0.50).float()  # [B, 14]
-        prior_valid = ch_tail_ok * (conf.unsqueeze(1) > 0.12).float()
-        prior_wav = prior_wav * prior_valid.unsqueeze(-1)
-        beat_meta = torch.stack([(best_lag.float() - 100.0) / 40.0, conf], dim=-1)  # [B, 2]
-        return prior_wav.to(ctx_wav.dtype), prior_valid.to(ctx_wav.dtype), beat_meta.to(ctx_wav.dtype)
+        conf_ok = (conf > 0.12).float()
+        prior_valid = ch_tail_ok * conf_ok.unsqueeze(1)
+
+        if self.prior_version == "v3":
+            # 3. Parabolic sub-sample peak interpolation for ±0.4 ms RR precision!
+            n_l = self.ac_lags.shape[0]
+            im = (best_i - 1).clamp(0, n_l - 1)
+            ip = (best_i + 1).clamp(0, n_l - 1)
+            rm = torch.gather(r_ac, 1, im.unsqueeze(1)).squeeze(1)
+            r0 = torch.gather(r_ac, 1, best_i.unsqueeze(1)).squeeze(1)
+            rp = torch.gather(r_ac, 1, ip.unsqueeze(1)).squeeze(1)
+            p_den = rm - 2.0 * r0 + rp
+            interior = (best_i > 0) & (best_i < (n_l - 1)) & (p_den < -1e-6)
+            delta = torch.where(interior, 0.5 * (rm - rp) / p_den.clamp_max(-1e-6), torch.zeros_like(r0)).clamp(-0.5, 0.5)
+            L_f = (best_lag.float() + delta).unsqueeze(1)  # [B, 1]
+
+            # 4. Fractional-sample linear 2-beat (0.70 / 0.30) template continuation
+            phase_f = self.t_hor_grid_f - torch.floor(self.t_hor_grid_f / L_f) * L_f  # [B, hor_n]
+            max_pos = float(T - 1) - 1e-4
+
+            def _gather_frac(k_beat: float) -> tuple[Tensor, Tensor]:
+                pos = (float(T) - k_beat * L_f + phase_f).clamp(0.0, max_pos)
+                i0 = torch.floor(pos).long()
+                i1 = (i0 + 1).clamp_max(T - 1)
+                frac = (pos - i0.float()).unsqueeze(1)
+                i0e = i0.unsqueeze(1).expand(B, C, self.hor_n)
+                i1e = i1.unsqueeze(1).expand(B, C, self.hor_n)
+                v = (1.0 - frac) * torch.gather(cw, 2, i0e) + frac * torch.gather(cw, 2, i1e)
+                m = torch.gather(co, 2, i0e) * torch.gather(co, 2, i1e)
+                return v, m
+
+            v1, m1 = _gather_frac(1.0)
+            v2, m2 = _gather_frac(2.0)
+            num = 0.70 * v1 * m1 + 0.30 * v2 * m2
+            den = 0.70 * m1 + 0.30 * m2
+            prior_wav = torch.where(den > 0.10, num / den.clamp_min(1e-5), torch.zeros_like(num)) * prior_valid.unsqueeze(-1)
+
+            # 5. Strictly causal 4-channel cardiac-cycle Fourier phase harmonics (zeroed when conf <= 0.12!)
+            ang = (2.0 * math.pi) * (self.t_hor_grid_f / L_f)  # [B, hor_n]
+            c_scale = (conf * conf_ok).view(B, 1, 1)
+            phase_feat = torch.stack([torch.sin(ang), torch.cos(ang), torch.sin(2.0 * ang), torch.cos(2.0 * ang)], dim=1) * c_scale
+            beat_meta = torch.stack([(L_f.squeeze(1) - 100.0) / 40.0, conf], dim=-1)
+        else:
+            # v2 integer-lag 3-beat continuation (0.55 / 0.30 / 0.15)
+            L_b = best_lag.unsqueeze(1)
+            phase = torch.remainder(self.t_hor_grid, L_b)
+            idx1 = (T - L_b + phase).clamp(0, T - 1).unsqueeze(1).expand(B, C, self.hor_n)
+            idx2 = (T - 2 * L_b + phase).clamp(0, T - 1).unsqueeze(1).expand(B, C, self.hor_n)
+            idx3 = (T - 3 * L_b + phase).clamp(0, T - 1).unsqueeze(1).expand(B, C, self.hor_n)
+            v1, m1 = torch.gather(cw, 2, idx1), torch.gather(co, 2, idx1)
+            v2, m2 = torch.gather(cw, 2, idx2), torch.gather(co, 2, idx2)
+            v3, m3 = torch.gather(cw, 2, idx3), torch.gather(co, 2, idx3)
+            num = 0.55 * v1 * m1 + 0.30 * v2 * m2 + 0.15 * v3 * m3
+            den = 0.55 * m1 + 0.30 * m2 + 0.15 * m3
+            prior_wav = torch.where(den > 0.10, num / den.clamp_min(1e-5), torch.zeros_like(num)) * prior_valid.unsqueeze(-1)
+            phase_feat = torch.zeros((B, 0, self.hor_n), device=ctx_wav.device, dtype=torch.float32)
+            beat_meta = torch.stack([(best_lag.float() - 100.0) / 40.0, conf], dim=-1)
+
+        return (
+            prior_wav.to(ctx_wav.dtype),
+            prior_valid.to(ctx_wav.dtype),
+            beat_meta.to(ctx_wav.dtype),
+            phase_feat.to(ctx_wav.dtype),
+        )
 
     def forward_onnx_tensors(
         self,
@@ -652,7 +738,7 @@ class SwinusHAMWav14LModel(nn.Module):
         anc_vec: Tensor,      # [B, 5]
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         B = ctx_wav.shape[0]
-        prior_wav, prior_valid, beat_meta = self.causal_beat_extrapolate(ctx_wav, ctx_obs)
+        prior_wav, prior_valid, beat_meta, phase_feat = self.causal_beat_extrapolate(ctx_wav, ctx_obs)
 
         x_in = torch.cat([ctx_wav, ctx_obs], dim=1)  # [B, 28, 3000]
         h5 = F.gelu(self.stem_c5(F.pad(x_in, (4, 0))))
@@ -676,9 +762,10 @@ class SwinusHAMWav14LModel(nn.Module):
             tok = blk(tok)
         mem = self.enc_norm(tok)
 
-        # Phase-locked future patch queries: learned query + boundary token + causal beat-prior patch stem!
+        # Phase-locked future patch queries: learned query + boundary token + causal beat-prior (+ Fourier phase in v3)!
         pv_exp = prior_valid.unsqueeze(-1).expand(B, N_WAV_CH, self.hor_n)
-        prior_tok = self.prior_stem(torch.cat([prior_wav, pv_exp], dim=1)).transpose(1, 2)  # [B, 30, D]
+        prior_in = torch.cat([prior_wav, pv_exp, phase_feat], dim=1) if self.n_phase_ch > 0 else torch.cat([prior_wav, pv_exp], dim=1)
+        prior_tok = self.prior_stem(prior_in).transpose(1, 2)  # [B, 30, D]
         h_dec = self.fut_queries.expand(B, -1, -1) + mem[:, -1:, :] + prior_tok
         for xblk in self.dec_xblocks:
             h_dec = xblk(h_dec, mem)
@@ -689,7 +776,8 @@ class SwinusHAMWav14LModel(nn.Module):
         # Seam-free 14-channel 125 Hz future waveforms with sample-level dilated cross-channel refiner!
         wp = self.wav_patch_head(h_dec).view(B, self.n_hor_p, N_WAV_CH * 3, self.patch_len)
         w_coarse = wp.permute(0, 2, 1, 3).reshape(B, N_WAV_CH * 3, self.hor_n)
-        hr = F.gelu(self.ref_in(torch.cat([w_coarse, prior_wav, pv_exp], dim=1)))
+        ref_cat = torch.cat([w_coarse, prior_wav, pv_exp, phase_feat], dim=1) if self.n_phase_ch > 0 else torch.cat([w_coarse, prior_wav, pv_exp], dim=1)
+        hr = F.gelu(self.ref_in(ref_cat))
         hr = hr + F.gelu(self.ref_d3(hr))
         hr = hr + F.gelu(self.ref_d9(hr))
         w_raw = w_coarse + self.ref_out(hr)
@@ -764,7 +852,7 @@ def _ham_wav14_loss(
 
     # Near-horizon exponential phase weight (2.0x on crisp 0..2s beats -> 0.5x on 4..6s HRV-drifted tail)
     w_t = (0.50 + 1.50 * torch.exp(-torch.arange(H, device=wq3.device, dtype=torch.float32) / 250.0)).view(1, 1, H)
-    ch_w = torch.ones((1, N_WAV_CH, 1), device=wq3.device, dtype=torch.float32)
+    ch_w = torch.full((1, N_WAV_CH, 1), 1.15, device=wq3.device, dtype=torch.float32)
     ch_w[:, 12, :] = 1.4   # PPG
     ch_w[:, 13, :] = 2.4   # ABP (clinical priority!)
     wm = m * ch_w * w_t
@@ -829,7 +917,7 @@ def _ham_wav14_loss(
 
     total = (
         l_pin
-        + 0.45 * l_corr
+        + 0.55 * l_corr
         + 0.25 * l_env
         + 0.15 * l_deriv
         + 0.25 * l_spec
@@ -1111,6 +1199,7 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=1500)
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--optimizer", choices=OPTIMIZER_CHOICES, default="cautious_normuon")
+    ap.add_argument("--prior-version", choices=("v2", "v3"), default="v3")
     ap.add_argument("--teacher-ckpt", type=Path, default=None)
     ap.add_argument("--kd-weight", type=float, default=0.45)
     ap.add_argument("--export-onnx", action="store_true")
@@ -1131,7 +1220,10 @@ def main() -> None:
     sampler = WeightedRandomSampler(torch.from_numpy(w_tr), num_samples=max(len(ds_tr), args.batch_size * 16), replacement=True)
     loader = DataLoader(ds_tr, batch_size=args.batch_size, sampler=sampler, num_workers=3, pin_memory=True, drop_last=True)
 
-    model = SwinusHAMWav14LModel(d_model=args.d_model, depth=args.depth, n_heads=args.n_heads, drop=args.drop).to(device)
+    model = SwinusHAMWav14LModel(
+        d_model=args.d_model, depth=args.depth, n_heads=args.n_heads, drop=args.drop,
+        prior_version=args.prior_version,
+    ).to(device)
     teacher: SwinusHAMWav14LModel | None = None
     if args.teacher_ckpt is not None and args.teacher_ckpt.exists():
         tck = torch.load(args.teacher_ckpt, map_location="cpu", weights_only=False)
@@ -1141,13 +1233,14 @@ def main() -> None:
             depth=int(tcfg.get("depth", 10)),
             n_heads=int(tcfg.get("n_heads", 8)),
             drop=0.0,
+            prior_version=str(tcfg.get("prior_version", "v2")),
         ).to(device)
         teacher.load_state_dict(tck["state_dict"], strict=True)
         for p in teacher.parameters():
             p.requires_grad_(False)
         teacher.eval()
     n_p = sum(p.numel() for p in model.parameters())
-    print(f"[{args.model_name}] v2 params={n_p/1e6:.2f}M train_items={len(ds_tr)} opt={args.optimizer} steps={args.steps} teacher={args.teacher_ckpt}", flush=True)
+    print(f"[{args.model_name}] {args.prior_version} params={n_p/1e6:.2f}M train_items={len(ds_tr)} opt={args.optimizer} steps={args.steps} teacher={args.teacher_ckpt}", flush=True)
 
     opt = build_optimizer(
         [{"named_params": list(model.named_parameters()), "lr": args.lr, "group_tag": "all"}],

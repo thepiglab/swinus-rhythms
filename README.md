@@ -25,8 +25,8 @@
 
 ### 2. Custom Runtimes & Optimization
 - **Pure-Rust WebAssembly Inference Engine (`swinus_ham_wasm/`):**
-  - Compiles both `HamTrendEngine` (`SWH2`, 24-channel any-subset forecaster) and `HamWav14LEngine` (`SWW1`, 14-channel 125 Hz 12-lead ECG + PPG + ABP forecaster) into a single **~230 KB `.wasm` binary** with **zero external ML runtime dependencies** (no ONNX Runtime, no PyTorch, no WebGPU required).
-  - FP16 binary weight exporter (`scripts/export_ham_wasm.py`) with automated PyTorch-vs-Rust parity tests (`swinus_ham_wasm/tests/parity.rs`) verified to `< 1e-4` max absolute error.
+  - Compiles both `HamTrendEngine` (`SWH2`, 24-channel any-subset forecaster) and `HamWav14LEngine` (`SWW2` / `SWW3`, 14-channel 125 Hz 12-lead ECG + PPG + ABP forecaster with causal sub-sample beat-phase prior) into a single **~288 KB `.wasm` binary** with **zero external ML runtime dependencies** (no ONNX Runtime, no PyTorch, no WebGPU required).
+  - FP16 binary weight exporter (`scripts/export_ham_wasm.py`) with automated PyTorch-vs-Rust parity tests (`swinus_ham_wasm/tests/parity.rs`) verified to **`8e-6`** max absolute error on the real trained `18.12 MB` `swinus-ham-wav14l-14m-edge-v2` binary (`110 ms` single-thread Rust CPU inference).
 - **Selective INT8 ONNX Edge Export:**
   - Compact `~9.8–11.3 MB` quantized CPU models running in `~2.2–3.3 ms` single-thread CPU latency (`swinus_edge.py`).
 - **Custom Second-Order / Orthogonalized Optimizers (`src/swinus_rhythms/optim/`):**
@@ -53,6 +53,8 @@ Selected single-model validation checkpoints from `runs_metrics/` (composite hem
 | `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend | Server GPU |
 | `4h` (`24h -> +4h`) | `swinus-timestral-209m-lc24h-4h-v2` | `4.5491` | Apache-2.0 backbone | Server GPU |
 | `4h` (`24h -> +4h`) | `swinus-edge-14m-v3-4h` | `4.6031` | Distilled edge student | Edge / Browser WASM |
+| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-14m-edge-v2` | `4.2381` | `ICU_ALL`: `abp_r2s=0.792`, `MAP=2.09 mmHg`; `CUFF`: `MAP=4.00`; `12L`: `r2s=0.413` (`Einth=0.007 mV`) | `13.9 MB` INT8 (`10.9 ms` CPU) / `18.1 MB` Rust-WASM `SWW2` |
+| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-55m-v2` | `4.3220` | `ICU_ALL`: `abp_r2s=0.791`, `MAP=2.17 mmHg`; `CUFF`: `MAP=4.04`; `12L`: `r2s=0.411` (`Einth=0.007 mV`) | Teacher waveform model (`48.8M`) |
 | `125 Hz` (`ECG+PPG -> BP`) | `swinus-jepa-ptt-v3-55m` | — | `5.57 mmHg` cuffless MAP MAE (`+40.8%` skill) | Waveform encoder |
 
 ---
