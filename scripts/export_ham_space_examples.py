@@ -86,6 +86,7 @@ def _select_trend_examples(
         "or_hypotension_onset": [],
         "or_stable_multimodal": [],
         "icu_hemodynamic_ecg": [],
+        "no_ecg_bp_only": [],
         "autonomic_tachy_swing": [],
         "ecg_st_or_arrhythmia": [],
     }
@@ -113,8 +114,15 @@ def _select_trend_examples(
                 continue
             if np.isfinite(hr_ctx).mean() < 0.80 or np.isfinite(hr_fut).mean() < 0.85:
                 continue
+            # Reject arterial transducer zero/flush drop artifacts for clean clinical demo curves
+            map_all = win[:, 0]
+            map_min_all = float(np.nanmin(map_all))
+            map_max_all = float(np.nanmax(map_all))
+            if map_min_all < 38.0 or map_max_all > 165.0:
+                continue
             # Count observed auxiliary & ECG channels
             n_ecg_ch = sum(1 for c in range(16, 24) if np.isfinite(ctx[:, c]).mean() >= 0.50)
+            n_ecg_any = sum(1 for c in range(16, 24) if np.isfinite(win[:, c]).any())
             n_aux_ch = sum(1 for c in [1, 2, 4, 5, 6, 7] if np.isfinite(ctx[:, c]).mean() >= 0.50)
             map_ctx_med = float(np.nanmedian(map_ctx[-max(6, ctx_steps // 8) :]))
             map_fut_min = float(np.nanmin(map_fut))
@@ -138,23 +146,27 @@ def _select_trend_examples(
             }
 
             # Bucket 1: Intraoperative hypotension onset (normotensive context -> drops < 65 mmHg)
-            if ds == "vitaldb" and map_ctx_med >= 70.0 and map_fut_min < 62.0 and n_ecg_ch >= 5:
+            if ds == "vitaldb" and map_ctx_med >= 70.0 and 42.0 <= map_fut_min < 62.0 and n_ecg_ch >= 5:
                 score = (map_ctx_med - map_fut_min) + 2.0 * n_ecg_ch + n_aux_ch
                 candidates["or_hypotension_onset"].append((score, payload_meta))
             # Bucket 2: Rich full-channel surgical monitoring (VitalDB with ECG+SpO2+EtCO2+Resp)
-            elif ds == "vitaldb" and 68.0 <= map_fut_med <= 95.0 and n_ecg_ch >= 6 and n_aux_ch >= 4:
+            elif ds == "vitaldb" and 68.0 <= map_fut_med <= 95.0 and map_fut_min >= 58.0 and n_ecg_ch >= 6 and n_aux_ch >= 4:
                 score = 3.0 * n_ecg_ch + 2.0 * n_aux_ch + float(np.nanstd(map_fut))
                 candidates["or_stable_multimodal"].append((score, payload_meta))
             # Bucket 3: ICU hemodynamic + ECG (Barcelona)
             if ds == "barcelona" and n_ecg_ch >= 4:
                 score = 2.0 * n_ecg_ch + 2.0 * n_aux_ch + abs(map_ctx_med - map_fut_min)
                 candidates["icu_hemodynamic_ecg"].append((score, payload_meta))
-            # Bucket 4: Autonomic stress / tachycardia swing (Erlangen Tilt/Valsalva or high HR swing)
-            if ds == "erlangen_radar_tfm" or (hr_fut_max > 110.0 and hr_swing > 12.0 and n_ecg_ch >= 4):
+            # Bucket 4: Non-ECG hemodynamic + bedside vitals only (zero ECG channels present!)
+            if n_ecg_any == 0 and n_aux_ch >= 3:
+                score = 3.0 * n_aux_ch + float(np.nanstd(map_fut)) + (10.0 if map_fut_min < 65.0 else 0.0)
+                candidates["no_ecg_bp_only"].append((score, payload_meta))
+            # Bucket 5: Autonomic stress / tachycardia swing (Erlangen Tilt/Valsalva or high HR swing)
+            if ds == "erlangen_radar_tfm" or (hr_fut_max > 110.0 and hr_fut_max < 175.0 and hr_swing > 12.0 and n_ecg_ch >= 4):
                 score = (20.0 if ds == "erlangen_radar_tfm" else 0.0) + hr_swing + 2.0 * n_ecg_ch
                 candidates["autonomic_tachy_swing"].append((score, payload_meta))
-            # Bucket 5: Acute ECG ST deviation (>= 0.10 mV) paired with BP/HR
-            if st_dev >= 0.10 and st_dev <= 1.20 and n_ecg_ch >= 6:
+            # Bucket 6: Realistic acute ECG ST deviation (0.10..0.45 mV) paired with BP/HR
+            if 0.10 <= st_dev <= 0.45 and n_ecg_ch >= 6:
                 score = 50.0 * st_dev + 2.0 * n_ecg_ch + abs(map_ctx_med - map_fut_min) * 0.2
                 candidates["ecg_st_or_arrhythmia"].append((score, payload_meta))
 
@@ -164,6 +176,7 @@ def _select_trend_examples(
         "or_hypotension_onset": "Intraoperative Hypotension Onset (MAP < 65 mmHg)",
         "or_stable_multimodal": "Full-Suite Surgical Monitoring (BP + ECG + SpO2 + EtCO2)",
         "icu_hemodynamic_ecg": "ICU Hemodynamics + Continuous ECG Electrophysiology",
+        "no_ecg_bp_only": "Non-ECG Hemodynamics & Bedside Vitals Only (BP + HR + SpO2/Resp)",
         "autonomic_tachy_swing": "Autonomic Stress & Baroreflex Swing",
         "ecg_st_or_arrhythmia": "ECG ST-Segment Deviation + Hemodynamic Coupling",
     }
@@ -259,8 +272,8 @@ def _select_wav14l_examples(data_dir: Path, n_ptbxl: int = 5, n_vitaldb: int = 4
                 "split": "val",
                 "fs_hz": 125,
                 "duration_s": 10.0,
-                "ctx_samples": 750,   # 6.0s context
-                "hor_samples": 500,   # 4.0s future ground truth
+                "ctx_samples": 950,   # 7.6s context (matches SwinusHAMWav14L training/val split!)
+                "hor_samples": 300,   # 2.4s future ground truth
                 "subject_id": sid,
                 "provenance": PERMISSIVE_DATASETS["ptb_xl"],
                 "channels_14": list(CANONICAL_14_CHANNELS),
@@ -353,6 +366,60 @@ def _select_wav14l_examples(data_dir: Path, n_ptbxl: int = 5, n_vitaldb: int = 4
             if picked >= n_vitaldb:
                 break
 
+    # 3. VitalDB CC BY 4.0 unseen `val` Non-ECG (PPG + ABP only, demonstrating no-ECG waveform forecasting!)
+    no_ecg_cands: list[tuple[float, int, str]] = []
+    for i, rk in enumerate(rkeys_wh):
+        if not str(rk).startswith("vitaldb"):
+            continue
+        m = mod_wh[i]
+        if (not m[0]) and (not m[1]) and m[2] and m[3]:
+            q = np.asarray(wav_wh[i], dtype=np.int16)
+            if (q[[2, 3]] == INT16_MISSING).mean() > 0.02:
+                continue
+            abp = q[3].astype(np.float32) * ABP_INT16_SCALE_MMHG
+            abp_med = float(np.median(abp))
+            if 50.0 <= abp_med <= 125.0:
+                no_ecg_cands.append((abp_med, i, str(rk)))
+    if no_ecg_cands:
+        no_ecg_cands.sort(key=lambda t: t[0])
+        used_ne: set[str] = set()
+        picked_ne = 0
+        for pos in np.linspace(0, len(no_ecg_cands) - 1, min(8, len(no_ecg_cands)), dtype=int):
+            abp_med, idx, rk = no_ecg_cands[int(pos)]
+            if rk in used_ne:
+                continue
+            used_ne.add(rk)
+            q = np.asarray(wav_wh[idx], dtype=np.int16)
+            ch_mask = [0] * 14
+            ppg = np.where(q[2] == INT16_MISSING, np.nan, q[2].astype(np.float32) * PPG_INT16_SCALE_UNIT)
+            abp = np.where(q[3] == INT16_MISSING, np.nan, q[3].astype(np.float32) * ABP_INT16_SCALE_MMHG)
+            ch_mask[12] = 1
+            ch_mask[13] = 1
+            cov7 = np.asarray(cov_wh[idx, :, :7], dtype=np.float32)
+            examples.append({
+                "id": f"wav14l_vitaldb_no_ecg_{picked_ne + 1}",
+                "mode_group": "icu_no_ecg_ppg_abp",
+                "title": f"OR Non-ECG PPG+ABP Waveform (MAP {abp_med:.0f} mmHg)",
+                "split": "val",
+                "fs_hz": 125,
+                "duration_s": 30.0,
+                "ctx_samples": 3000,
+                "hor_samples": 750,
+                "record_key": rk,
+                "provenance": PERMISSIVE_DATASETS["vitaldb"],
+                "channels_14": list(CANONICAL_14_CHANNELS),
+                "ch_mask": ch_mask,
+                "waveforms_by_channel": {
+                    "PPG": _clean_float_list(ppg, decimals=4),
+                    "ABP": _clean_float_list(abp, decimals=2),
+                },
+                "cov_1hz_channels": list(WAV_COV_CHANNELS[:7]),
+                "cov_1hz": [_clean_float_list(cov7[t], decimals=2) for t in range(cov7.shape[0])],
+            })
+            picked_ne += 1
+            if picked_ne >= 2:
+                break
+
     return examples
 
 
@@ -370,8 +437,8 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1m cadence: 4h context (240 steps) -> +1h horizon (60 steps) for lightweight browser JSONs (model supports up to 24h!)
-    ex_1m = _select_trend_examples(args.data_dir / "store_1m", cadence_s=60, ctx_steps=240, hor_steps=60, max_per_bucket=2)
+    # 1m cadence: 12h context (720 steps) -> +1h horizon (60 steps), matching swinus-ham-edge-14m-1m natively!
+    ex_1m = _select_trend_examples(args.data_dir / "store_1m", cadence_s=60, ctx_steps=720, hor_steps=60, max_per_bucket=2)
     (args.out_dir / "ham_trend_examples_1m.json").write_text(json.dumps({
         "schema": "swinus_ham_trend_examples_v1",
         "split": "val",
@@ -380,7 +447,17 @@ def main() -> None:
         "examples": ex_1m,
     }, separators=(",", ":")))
 
-    # 10s cadence: 1h context (360 steps) -> +30m horizon (180 steps)
+    # 4h horizon on 1m cadence: 12h context (720 steps) -> +4h horizon (240 steps), matching swinus-ham-edge-14m-4h!
+    ex_4h = _select_trend_examples(args.data_dir / "store_1m", cadence_s=60, ctx_steps=720, hor_steps=240, max_per_bucket=2)
+    (args.out_dir / "ham_trend_examples_4h.json").write_text(json.dumps({
+        "schema": "swinus_ham_trend_examples_v1",
+        "split": "val",
+        "test_locked": True,
+        "licenses_only": ["CC BY 4.0"],
+        "examples": ex_4h,
+    }, separators=(",", ":")))
+
+    # 10s cadence: 1h context (360 steps) -> +30m horizon (180 steps), matching swinus-ham-edge-14m-10s!
     ex_10s = _select_trend_examples(args.data_dir / "store_10s", cadence_s=10, ctx_steps=360, hor_steps=180, max_per_bucket=2)
     (args.out_dir / "ham_trend_examples_10s.json").write_text(json.dumps({
         "schema": "swinus_ham_trend_examples_v1",
@@ -390,7 +467,7 @@ def main() -> None:
         "examples": ex_10s,
     }, separators=(",", ":")))
 
-    # 14-ch 125 Hz waveform examples (PTB-XL 12-lead ECG + VitalDB triple ECG+PPG+ABP)
+    # 14-ch 125 Hz waveform examples (PTB-XL 12-lead ECG + VitalDB triple ECG+PPG+ABP + VitalDB non-ECG PPG+ABP)
     ex_wav = _select_wav14l_examples(args.data_dir, n_ptbxl=5, n_vitaldb=4)
     (args.out_dir / "ham_wav14l_examples.json").write_text(json.dumps({
         "schema": "swinus_ham_wav14l_examples_v1",
@@ -402,8 +479,9 @@ def main() -> None:
 
     print(
         f"[export_ham_space_examples] Exported CC-BY-4.0 unseen val examples -> {args.out_dir}:\n"
-        f"  1m trend: {len(ex_1m)} examples\n"
-        f"  10s trend: {len(ex_10s)} examples\n"
+        f"  1m trend (720->60): {len(ex_1m)} examples\n"
+        f"  4h trend (720->240): {len(ex_4h)} examples\n"
+        f"  10s trend (360->180): {len(ex_10s)} examples\n"
         f"  125Hz wav14l: {len(ex_wav)} examples",
         flush=True,
     )
