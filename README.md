@@ -50,7 +50,8 @@ Selected single-model validation checkpoints from `runs_metrics/` (composite hem
 | `10s` (`4h -> +30m`) | `swinus-edge-14m-v3-10s` | `4.5131` | Distilled edge student | `11.3 MB` INT8 (`3.3 ms` CPU) |
 | `1m` (`24h -> +1h`) | `swinus-chronos3-1.5b-lc24h-1m-v2` | `3.7693` | `3.6785` / `5.98 mmHg` | Server GPU (`Onset65 0.863`) |
 | `1m` (`24h -> +1h`) | `swinus-edge-14m-v3-1m` | `3.8126` | Distilled edge student | `9.8 MB` INT8 (`2.2 ms` CPU) |
-| `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend | Server GPU |
+| `4h` (`24h -> +4h`) | `swinus-ham-trend-209m-4h` | `4.4991` | `INV`: `crps=4.415 / 7.24 mmHg` (beats `NO_ECG 4.441`), `HR=4.75`, `ST=0.029 mV`, `PTT=20.5 ms` | Apache-2.0 24-ch HAM (`211M`) |
+| `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend (BP-only baseline) | Server GPU |
 | `4h` (`24h -> +4h`) | `swinus-timestral-209m-lc24h-4h-v2` | `4.5491` | Apache-2.0 backbone | Server GPU |
 | `4h` (`24h -> +4h`) | `swinus-edge-14m-v3-4h` | `4.6031` | Distilled edge student | Edge / Browser WASM |
 | `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-14m-edge-v3` | `4.1157` | `ICU_ALL`: `abpMAE=7.89`, `II_r2s=0.544`, `ppg_r=0.682`; `12L`: `r2s=0.424`, `1L->12L=0.352`, `2L->12L=0.370` (`Einth=0.0075 mV`) | `14.1 MB` INT8 (`11.3 ms` CPU) / `18.2 MB` Rust-WASM `SWW3` |
