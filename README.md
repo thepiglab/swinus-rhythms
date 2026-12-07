@@ -53,8 +53,8 @@ Selected single-model validation checkpoints from `runs_metrics/` (composite hem
 | `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend | Server GPU |
 | `4h` (`24h -> +4h`) | `swinus-timestral-209m-lc24h-4h-v2` | `4.5491` | Apache-2.0 backbone | Server GPU |
 | `4h` (`24h -> +4h`) | `swinus-edge-14m-v3-4h` | `4.6031` | Distilled edge student | Edge / Browser WASM |
-| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-55m-v3` | `4.2033` | `ICU_ALL`: `abpMAE=7.90`, `II_r2s=0.544`; `12L`: `r2s=0.423`, `1L->12L=0.351` (`Einth=0.007 mV`) | Sub-sample phase + Fourier harmonics (`48.9M`) |
-| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-14m-edge-v2` | `4.2381` | `ICU_ALL`: `abp_r2s=0.792`, `MAP=2.09 mmHg`; `CUFF`: `MAP=4.00`; `12L`: `r2s=0.413` (`Einth=0.007 mV`) | `13.9 MB` INT8 (`10.9 ms` CPU) / `18.1 MB` Rust-WASM `SWW2` |
+| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-14m-edge-v3` | `4.1157` | `ICU_ALL`: `abpMAE=7.89`, `II_r2s=0.544`, `ppg_r=0.682`; `12L`: `r2s=0.424`, `1L->12L=0.352`, `2L->12L=0.370` (`Einth=0.0075 mV`) | `14.1 MB` INT8 (`11.3 ms` CPU) / `18.2 MB` Rust-WASM `SWW3` |
+| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-55m-v3` | `4.2033` | `ICU_ALL`: `abpMAE=7.90`, `II_r2s=0.544`; `12L`: `r2s=0.423`, `1L->12L=0.351` (`Einth=0.0069 mV`) | Teacher waveform model (`48.9M`) |
 | `125 Hz` (`ECG+PPG -> BP`) | `swinus-jepa-ptt-v3-55m` | — | `5.57 mmHg` cuffless MAP MAE (`+40.8%` skill) | Waveform encoder |
 
 ---
