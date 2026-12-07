@@ -1717,11 +1717,12 @@ def main() -> None:
             continue
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, 1.5)
         if not torch.isfinite(grad_norm):
+            bad_names = [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()][:4]
             opt.zero_grad(set_to_none=True)
             consec_bad += 1
-            print(f"  [{args.model_name}] WARN step={step} non-finite grad_norm skipped (consec={consec_bad})", flush=True)
+            print(f"  [{args.model_name}] WARN step={step} non-finite grad_norm skipped (consec={consec_bad}, bad={bad_names})", flush=True)
             if consec_bad >= 30:
-                raise RuntimeError(f"[{args.model_name}] Aborting: {consec_bad} consecutive non-finite grad_norm steps!")
+                raise RuntimeError(f"[{args.model_name}] Aborting: {consec_bad} consecutive non-finite grad_norm steps (bad={bad_names})!")
             continue
         consec_bad = 0
         opt.step()

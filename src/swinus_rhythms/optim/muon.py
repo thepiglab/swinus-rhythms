@@ -34,11 +34,11 @@ _POLAR_EXPRESS_RAW = (
 def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
     assert G.ndim == 2
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.bfloat16()
-    transposed = X.size(0) > X.size(1)
+    Xf = G.float()
+    transposed = Xf.size(0) > Xf.size(1)
     if transposed:
-        X = X.mT
-    X = X / (X.norm() + 1e-7)
+        Xf = Xf.mT
+    X = (Xf / (Xf.norm() + 1e-7)).bfloat16()
     for _ in range(steps):
         A = X @ X.mT
         B = b * A + c * (A @ A)
@@ -51,11 +51,11 @@ def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
 @torch.no_grad()
 def zeropower_via_polar_express(G: Tensor, steps: int = 5) -> Tensor:
     assert G.ndim == 2
-    X = G.bfloat16()
-    transposed = X.size(0) > X.size(1)
+    Xf = G.float()
+    transposed = Xf.size(0) > Xf.size(1)
     if transposed:
-        X = X.mT
-    X = X / (X.norm() * 1.02 + 1e-6)
+        Xf = Xf.mT
+    X = (Xf / (Xf.norm() * 1.02 + 1e-6)).bfloat16()
     n_it = min(steps, len(_POLAR_EXPRESS_RAW))
     for i in range(n_it):
         a, b, c = _POLAR_EXPRESS_RAW[i]
@@ -77,6 +77,7 @@ _AUX_NAME_SUBSTRINGS = (
     "quantile", "output_patch", "input_patch", "patch_in", "patch_out",
     "residual_gate", "b_delta", "mix_logit", "d_skip", "a_log", "dt_bias",
     "queries", "pos", "cls_token", "router_gate", "lambda_", "magnitude",
+    "lora_",
 )
 
 
@@ -188,9 +189,11 @@ class MuonWithAuxAdamW(torch.optim.Optimizer):
 
                     if cautious:
                         mask = (u * g.float() > 0).float()
-                        frac = mask.mean().clamp_min(1e-3)
+                        frac = mask.mean().clamp_min(0.25)
                         u = u * (mask / frac)
 
+                    if not torch.isfinite(u).all():
+                        continue
                     if anchor_wd > 0.0 and "p0" in state:
                         p.add_(state["p0"].to(p.dtype) - p, alpha=lr * anchor_wd)
                     elif wd != 0.0:
@@ -213,8 +216,6 @@ class MuonWithAuxAdamW(torch.optim.Optimizer):
                     exp_avg = state["exp_avg"]
                     exp_avg_sq = state["exp_avg_sq"]
 
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
                     exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
                     exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
                     bc1 = 1.0 - beta1 ** t
@@ -223,7 +224,11 @@ class MuonWithAuxAdamW(torch.optim.Optimizer):
                     u = (exp_avg / bc1) / denom
                     if cautious:
                         mask = (u * g > 0).to(u.dtype)
-                        u = u * (mask / mask.mean().clamp_min(1e-3))
+                        u = u * (mask / mask.mean().clamp_min(0.25))
+                    if not torch.isfinite(u).all():
+                        continue
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
                     p.add_(u, alpha=-lr)
 
         return loss
@@ -274,7 +279,7 @@ def build_optimizer(
                     n_aux_p += p.numel()
                     n_aux_t += 1
             wd = g.get("weight_decay", weight_decay)
-            g_awd = float(g.get("anchor_wd", anchor_wd if g.get("group_tag") == "bb" else 0.0))
+            g_awd = float(g.get("anchor_wd", anchor_wd if g.get("group_tag") in ("bb", "backbone") else 0.0))
             if soap_ps:
                 pg = {"params": soap_ps, "lr": g["lr"], "lr_scale": float(muon_lr_mult), "weight_decay": wd, "anchor_wd": g_awd, "use_soap": True, "group_id": gi}
                 if "group_tag" in g:
@@ -314,7 +319,7 @@ def build_optimizer(
                 n_aux_p += p.numel()
                 n_aux_t += 1
         wd = g.get("weight_decay", weight_decay)
-        g_awd = float(g.get("anchor_wd", anchor_wd if g.get("group_tag") == "bb" else 0.0))
+        g_awd = float(g.get("anchor_wd", anchor_wd if g.get("group_tag") in ("bb", "backbone") else 0.0))
         if muon_ps:
             pg = {"params": muon_ps, "lr": g["lr"], "lr_scale": float(muon_lr_mult), "weight_decay": wd, "anchor_wd": g_awd, "use_muon": True, "group_id": gi}
             if "group_tag" in g:

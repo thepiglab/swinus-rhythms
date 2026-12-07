@@ -267,7 +267,8 @@ class DoRALinear(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         w_comb = self.base.weight.float() + (self.lora_B @ self.lora_A) * self.scale
-        w_eff = (self.magnitude.unsqueeze(1) / w_comb.norm(p=2, dim=1, keepdim=True).detach().clamp_min(1e-6)) * w_comb
+        mag = self.magnitude.float().clamp(0.05, 50.0)
+        w_eff = (mag.unsqueeze(1) / w_comb.norm(p=2, dim=1, keepdim=True).detach().clamp_min(1e-6)) * w_comb
         b = self.base.bias.to(x.dtype) if self.base.bias is not None else None
         return F.linear(self.drop(x), w_eff.to(x.dtype), b)
 
