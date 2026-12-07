@@ -506,14 +506,32 @@ def _ham_cdf_event_priors(
     return torch.cat([hypo6, torch.stack([l_tachy, l_brady, l_st], dim=-1)], dim=-1).to(map_q21.dtype)  # [B, 9]
 
 
+class _SafeNanToNumFn(torch.autograd.Function):
+    """Replace non-finite entries in forward AND zero their gradients in backward (prevents 0 * NaN weight poisoning!)."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, nan_val: float, posinf_val: float, neginf_val: float) -> Tensor:
+        finite = torch.isfinite(x)
+        ctx.save_for_backward(finite)
+        return torch.nan_to_num(x, nan=nan_val, posinf=posinf_val, neginf=neginf_val)
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        (finite,) = ctx.saved_tensors
+        g = torch.where(finite & torch.isfinite(grad_out), grad_out, torch.zeros_like(grad_out))
+        return g, None, None, None
+
+
+def _safe_nan_to_num(x: Tensor, nan: float = 0.0, posinf: float = 400.0, neginf: float = -5.0) -> Tensor:
+    return _SafeNanToNumFn.apply(x, float(nan), float(posinf), float(neginf))
+
+
 def _fill_variate_for_fm(v_ctx: Tensor, anchor: Tensor, min_amp: float = 0.05) -> Tensor:
     """Strictly causal step-hold fill for any variate slot fed to Chronos-3 / Timestral."""
     out = _causal_ffill_map(v_ctx, anchor)
-    # _causal_ffill_map already handles all-NaN & constant variance cleanly!
     if min_amp < 0.05:
-        # For mV-scale ST channel, keep non-NaN clean
         out = torch.nan_to_num(out, nan=0.0, posinf=5.0, neginf=-5.0)
-    return out
+    return out.clamp(-1000.0, 1000.0)
 
 
 class HAMBoundaryNet(nn.Module):
@@ -725,14 +743,14 @@ class SwinusHAMChronos3DoRA(nn.Module):
             if k < 6:
                 fm_list.append(_fill_variate_for_fm(x24[:, ci, :], anchors8[:, k], min_amp=(0.01 if k == 2 else 0.05)))
             else:
-                fm_list.append(x24[:, ci, :])
+                v_cov = x24[:, ci, :]
+                fm_list.append(torch.where(torch.isfinite(v_cov), v_cov.clamp(-1000.0, 1000.0), v_cov))
         raw_fm = torch.stack(fm_list, dim=1)  # [B, 16, L]
         V = raw_fm.shape[1]
         gids = torch.arange(B, device=x24.device, dtype=torch.long).repeat_interleave(V)
         out_c3 = self.backbone(context=raw_fm.reshape(B * V, L), group_ids=gids, num_output_patches=self.num_output_patches)
         qp = out_c3.quantile_preds[:, :, : self.hor_len].float().permute(0, 2, 1).view(B, V, self.hor_len, -1)
-        fm_tgt_q21 = qp[:, :6, :, :][:, :, :, self.idx_q21]  # [B, 6, H, 21]
-        fm_tgt_q21 = torch.nan_to_num(fm_tgt_q21, nan=0.0, posinf=400.0, neginf=-5.0)
+        fm_tgt_q21 = _safe_nan_to_num(qp[:, :6, :, :][:, :, :, self.idx_q21], nan=0.0, posinf=400.0, neginf=-5.0)
 
         b_glob, b_q_delta = self.boundary_net(x24, anc24, sd24, mod_vec, mode_cuff, dt_cuff)
         return self.head(fm_tgt_q21, b_glob, b_q_delta, anchors8, tgt_sc6, mod_vec, mode_cuff, dt_cuff)
@@ -780,8 +798,7 @@ class SwinusHAMTimestral(nn.Module):
 
         q_all = self.backbone.predict_block(rows.reshape(B * V, -1), mask.reshape(B * V, -1), gids, self.horizon_patches, role_ids=rids)
         q_bv = q_all.view(B, V, -1, q_all.shape[-1])[:, :, : self.hor_len, :].float()
-        fm_tgt_q21 = q_bv[:, :6, :, :][:, :, :, self.idx_q21]
-        fm_tgt_q21 = torch.nan_to_num(fm_tgt_q21, nan=0.0, posinf=400.0, neginf=-5.0)
+        fm_tgt_q21 = _safe_nan_to_num(q_bv[:, :6, :, :][:, :, :, self.idx_q21], nan=0.0, posinf=400.0, neginf=-5.0)
 
         b_glob, b_q_delta = self.boundary_net(x24, anc24, sd24, mod_vec, mode_cuff, dt_cuff)
         return self.head(fm_tgt_q21, b_glob, b_q_delta, anchors8, tgt_sc6, mod_vec, mode_cuff, dt_cuff)
@@ -1495,12 +1512,17 @@ def build_ham_trend_model(
             for n, p in layers[idx_l].named_parameters():
                 p.requires_grad_(True)
                 bb_named.append((f"backbone.transformer.layers.{idx_l}.{n}", p))
-        for nm in ("norm", "output_head", "input_proj"):
-            mod = getattr(model.backbone, nm, None) or getattr(model.backbone.transformer, nm, None)
+        for nm in ("out_norm", "norm", "head", "output_head"):
+            mod = getattr(model.backbone.transformer, nm, None) or getattr(model.backbone, nm, None)
             if mod is not None:
                 for n, p in mod.named_parameters():
                     p.requires_grad_(True)
                     bb_named.append((f"backbone.{nm}.{n}", p))
+        if hasattr(model.backbone, "representation") and hasattr(model.backbone.representation, "forecast_query"):
+            fq = model.backbone.representation.forecast_query
+            if isinstance(fq, nn.Parameter):
+                fq.requires_grad_(True)
+                bb_named.append(("backbone.representation.forecast_query", fq))
         head_named = [(f"boundary_net.{n}", p) for n, p in model.boundary_net.named_parameters()] + [(f"head.{n}", p) for n, p in model.head.named_parameters()]
         return model, [
             {"named_params": bb_named, "group_tag": "backbone"},
@@ -1642,6 +1664,8 @@ def main() -> None:
 
     best_score = float("inf")
     best_comp_bp = float("inf")
+    consec_bad = 0
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     history: list[dict[str, Any]] = []
     it = iter(loader)
     t0 = time.monotonic()
@@ -1686,8 +1710,20 @@ def main() -> None:
 
         if not ok_step:
             opt.zero_grad(set_to_none=True)
+            consec_bad += 1
+            print(f"  [{args.model_name}] WARN step={step} non-finite loss skipped (consec={consec_bad})", flush=True)
+            if consec_bad >= 30:
+                raise RuntimeError(f"[{args.model_name}] Aborting: {consec_bad} consecutive non-finite steps!")
             continue
-        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.5)
+        grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, 1.5)
+        if not torch.isfinite(grad_norm):
+            opt.zero_grad(set_to_none=True)
+            consec_bad += 1
+            print(f"  [{args.model_name}] WARN step={step} non-finite grad_norm skipped (consec={consec_bad})", flush=True)
+            if consec_bad >= 30:
+                raise RuntimeError(f"[{args.model_name}] Aborting: {consec_bad} consecutive non-finite grad_norm steps!")
+            continue
+        consec_bad = 0
         opt.step()
         if ema_shadow is not None:
             dec = min(args.ema_decay, float(1 + step) / float(10 + step))
@@ -1789,6 +1825,8 @@ def main() -> None:
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
     (args.out_dir / f"metrics_{args.model_name}_val.json").write_text(json.dumps(rep, indent=2) + "\n")
+    if not math.isfinite(best_score) or not best_p.exists():
+        raise RuntimeError(f"[{args.model_name}] Training produced no valid finite checkpoint (best_comp_ham={best_score})!")
     print(f"[{args.model_name}] DONE best_comp_bp={best_comp_bp:.4f} best_comp_ham={best_score:.4f} ({time.monotonic() - t0:.1f}s)", flush=True)
 
 

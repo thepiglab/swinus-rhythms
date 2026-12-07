@@ -577,6 +577,24 @@ class BaselinesAndLeakageTests(unittest.TestCase):
             "y_vit": torch.full((2, 6, 4), 80.0),
             "y_vit_m": torch.ones(2, 6, 4),
         }
+        # Verify causal_beat_extrapolate locks exact beat period (96 samples = 78.1 bpm) & silences all-zero input!
+        t_syn = torch.arange(3000, dtype=torch.float32)
+        wave_syn = (torch.sin(2.0 * math.pi * t_syn / 96.0) + 0.4 * torch.cos(4.0 * math.pi * t_syn / 96.0)).view(1, 1, 3000).expand(1, 14, 3000).clone()
+        pw, pv, bm = w14.causal_beat_extrapolate(wave_syn, torch.ones_like(wave_syn))
+        est_lag = round(float(bm[0, 0].item()) * 40.0 + 100.0)
+        self.assertLessEqual(abs(est_lag - 96), 1)
+        self.assertGreater(float(bm[0, 1].item()), 0.90)
+        pw0, pv0, bm0 = w14.causal_beat_extrapolate(torch.zeros_like(wave_syn), torch.ones_like(wave_syn))
+        self.assertEqual(float(bm0[0, 1].item()), 0.0)
+        self.assertEqual(float(pw0.abs().max().item()), 0.0)
+
+        # Verify _safe_nan_to_num zeroes NaN gradients in backward (prevents NaN weight poisoning!)
+        x_nan = torch.tensor([1.0, float("nan"), 3.0], requires_grad=True)
+        y_safe = _ht._safe_nan_to_num(x_nan)
+        (y_safe.sum()).backward()
+        self.assertTrue(torch.all(torch.isfinite(x_nan.grad)))
+        self.assertEqual(float(x_nan.grad[1].item()), 0.0)
+
         wo = w14(wb)
         self.assertEqual(tuple(wo["fut_wav_q3"].shape), (2, 14, 750, 3))
         self.assertTrue(torch.all(wo["fut_wav_q3"][..., 2] >= wo["fut_wav_q3"][..., 1] - 1e-5))

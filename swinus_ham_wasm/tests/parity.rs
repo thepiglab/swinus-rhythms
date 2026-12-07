@@ -1,6 +1,6 @@
 //! Exact PyTorch-vs-Rust numerical parity tests for `swinus_ham_wasm`:
 //!   1. `HamTrendModel` (`SWH2` = `SwinusHAMEdgeModel` 24-ch BP+HR+ECG + 9 CDF alerts)
-//!   2. `HamWav14Model` (`SWW1` = `SwinusHAMWav14LModel` 14-ch 125 Hz 12-Lead ECG+PPG+ABP)
+//!   2. `HamWav14Model` (`SWW2` = `SwinusHAMWav14LModel` v2 14-ch 125 Hz 12-Lead ECG+PPG+ABP)
 
 use std::fs;
 use std::path::Path;
@@ -110,7 +110,7 @@ fn parity_ham_wav14l_matches_pytorch() {
         }
     }
     println!(
-        "[PARITY HAM-Wav-14L SWW1] len={} max_abs_diff={:.6} (at idx {}: got={} exp={})",
+        "[PARITY HAM-Wav-14L SWW2] len={} max_abs_diff={:.6} (at idx {}: got={} exp={})",
         got.len(), max_diff, worst_i, got[worst_i], exp[worst_i]
     );
     assert!(max_diff < 1e-3, "HAM-Wav-14L parity drift too large: {max_diff}");

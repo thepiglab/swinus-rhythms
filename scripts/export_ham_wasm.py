@@ -1,4 +1,4 @@
-"""Export `Swinus Rhythms HAM` models (`SwinusHAMEdgeModel` -> `SWH2`, `SwinusHAMWav14LModel` -> `SWW1`)
+"""Export `Swinus Rhythms HAM` models (`SwinusHAMEdgeModel` -> `SWH2`, `SwinusHAMWav14LModel` v2 -> `SWW2`)
 to compact FP16 binary weights for `swinus_ham_wasm/` pure-Rust WebAssembly inference, with exact
 PyTorch-vs-Rust parity reference vectors (and optional `CC BY 4.0` unseen-`val` 12-lead PTB-XL demo bundle!).
 """
@@ -116,8 +116,9 @@ def export_ham_wav14l_model(
     out_bin: Path,
     ref_dir: Path | None = None,
 ) -> dict[str, Any]:
+    skip = {"ac_lags", "ac_lag_idx", "ac_ch_sqrt_w", "t_hor_grid"}
     sd = model.cpu().eval().state_dict()
-    specs, deq = _quantize_state_fp16(sd, skip_keys=set())
+    specs, deq = _quantize_state_fp16(sd, skip_keys=skip)
     cfg = {
         "name": name,
         "ctx_n": int(model.ctx_n),
@@ -127,7 +128,7 @@ def export_ham_wav14l_model(
         "depth": int(len(model.enc_blocks)),
         "n_heads": int(model.n_heads),
     }
-    _write_bin(out_bin, b"SWW1", cfg, specs)
+    _write_bin(out_bin, b"SWW2", cfg, specs)
 
     info: dict[str, Any] = {"bin_mb": round(out_bin.stat().st_size / 1e6, 2), "cfg": cfg}
     if ref_dir is not None:
@@ -139,10 +140,15 @@ def export_ham_wav14l_model(
         mq.load_state_dict(deq, strict=True)
         rng = np.random.default_rng(2027)
         ctx_s = cfg["ctx_n"] // 125
-        cw = rng.normal(0, 0.8, (N_WAV_CH, cfg["ctx_n"])).astype(np.float32)
+        # Periodic synthetic cardiac waveform (RR=96 samples = 78 bpm) + noise so causal_beat_extrapolate locks crisply!
+        t_idx = np.arange(cfg["ctx_n"], dtype=np.float32)
+        base_beat = np.sin(2.0 * np.pi * t_idx / 96.0) + 0.5 * np.cos(4.0 * np.pi * t_idx / 96.0)
+        cw = (0.7 * base_beat[None, :] + rng.normal(0, 0.15, (N_WAV_CH, cfg["ctx_n"]))).astype(np.float32)
         co = np.ones((N_WAV_CH, cfg["ctx_n"]), dtype=np.float32)
         co[6:12, : cfg["ctx_n"] // 2] = 0.0  # exercise right-aligned variable-context & missing leads!
         cw[6:12, : cfg["ctx_n"] // 2] = 0.0
+        co[13, :] = 0.0  # exercise cuffless masked ABP channel!
+        cw[13, :] = 0.0
         sc = rng.normal(0, 0.5, (7, ctx_s)).astype(np.float32)
         so = np.ones((7, ctx_s), dtype=np.float32)
         mp = np.ones(N_WAV_CH, dtype=np.float32)
@@ -188,8 +194,8 @@ def main() -> None:
 
         mw = SwinusHAMWav14LModel(ctx_n=1000, hor_n=250, patch_len=25, d_model=64, depth=2, n_heads=4, drop=0.0).eval()
         with torch.no_grad():
-            mw.wav_refine[-1].weight.normal_(0.0, 0.03)
-            mw.wav_refine[-1].bias.normal_(0.0, 0.03)
+            mw.ref_out.weight.normal_(0.0, 0.03)
+            mw.ref_out.bias.normal_(0.0, 0.03)
             mw.vit_head[-1].weight.normal_(0.0, 0.03)
             mw.vit_head[-1].bias.normal_(0.0, 0.03)
         iw = export_ham_wav14l_model(mw, "ham-wav14l-smoke", args.smoke_refs_dir / "ham_wav14l_ref.bin", ref_dir=args.smoke_refs_dir)

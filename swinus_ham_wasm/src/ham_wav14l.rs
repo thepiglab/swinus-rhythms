@@ -1,11 +1,16 @@
-//! Pure-Rust inference for `SwinusHAMWav14LModel` (`SWW1` binary format).
+//! Pure-Rust inference for `SwinusHAMWav14LModel` v2 (`SWW2` binary format).
 //! Exact 1-to-1 mirror of `SwinusHAMWav14LModel.forward_onnx_tensors` in `swinus_ham_wav.py`:
-//! 14-Channel Universal `12-Lead ECG [I..V6] + PPG + ABP` (125 Hz) Waveform Forecaster + Coherent Vitals!
+//! 14-Channel Universal `12-Lead ECG [I..V6] + PPG + ABP` (125 Hz) Waveform Forecaster
+//! with strictly causal autocorrelation beat-phase extrapolation, 2-layer cross-attention decoder,
+//! 110-sample dilated cross-channel refiner, and coherent per-second vitals!
 
-use crate::ops::{gelu, softmax_inplace, softplus, Conv1d, LayerNorm, Linear, Tensors, TransformerBlock};
+use crate::ops::{gelu, sigmoid, softmax_inplace, softplus, Conv1d, LayerNorm, Linear, Tensors, TransformerBlock};
 use serde::Deserialize;
 
 pub const N_WAV_CH: usize = 14;
+const LAG_MIN: usize = 44;
+const LAG_MAX: usize = 175;
+const AC_WIN: usize = 280;
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct HamWav14Config {
@@ -26,6 +31,87 @@ pub struct HamWav14Out {
     pub hr_q3: Vec<f32>,      // [hor_s * 3]
 }
 
+struct CrossAttnBlock {
+    ln_q: LayerNorm,
+    ln_kv: LayerNorm,
+    q_proj: Linear,
+    kv_proj: Linear,
+    out_proj: Linear,
+    self_blk: TransformerBlock,
+    d_model: usize,
+    n_heads: usize,
+}
+
+impl CrossAttnBlock {
+    fn load(t: &mut Tensors, prefix: &str, d_model: usize, n_heads: usize) -> Result<Self, String> {
+        Ok(CrossAttnBlock {
+            ln_q: LayerNorm::load(t, &format!("{prefix}.ln_q"))?,
+            ln_kv: LayerNorm::load(t, &format!("{prefix}.ln_kv"))?,
+            q_proj: Linear::load(t, &format!("{prefix}.q_proj"))?,
+            kv_proj: Linear::load(t, &format!("{prefix}.kv_proj"))?,
+            out_proj: Linear::load(t, &format!("{prefix}.out_proj"))?,
+            self_blk: TransformerBlock::load(t, &format!("{prefix}.self_blk"), d_model, n_heads)?,
+            d_model,
+            n_heads,
+        })
+    }
+
+    fn forward_inplace(&self, x: &mut [f32], n_q: usize, mem: &[f32], n_m: usize) {
+        let d = self.d_model;
+        let nh = self.n_heads;
+        let dh = d / nh;
+        let scale = 1.0 / (dh as f32).sqrt();
+
+        let mut q_all = vec![0f32; n_q * d];
+        let mut h_q = vec![0f32; d];
+        for t in 0..n_q {
+            self.ln_q.apply(&x[t * d..(t + 1) * d], &mut h_q);
+            self.q_proj.apply(&h_q, &mut q_all[t * d..(t + 1) * d]);
+        }
+        let mut kv_all = vec![0f32; n_m * 2 * d];
+        let mut h_m = vec![0f32; d];
+        for t in 0..n_m {
+            self.ln_kv.apply(&mem[t * d..(t + 1) * d], &mut h_m);
+            self.kv_proj.apply(&h_m, &mut kv_all[t * 2 * d..(t + 1) * 2 * d]);
+        }
+
+        let mut xattn = vec![0f32; n_q * d];
+        let mut scores = vec![0f32; n_m];
+        for head in 0..nh {
+            let h_off = head * dh;
+            for tq in 0..n_q {
+                let q = &q_all[tq * d + h_off..tq * d + h_off + dh];
+                for tk in 0..n_m {
+                    let k = &kv_all[tk * 2 * d + h_off..tk * 2 * d + h_off + dh];
+                    let mut dot = 0f32;
+                    for i in 0..dh {
+                        dot += q[i] * k[i];
+                    }
+                    scores[tk] = dot * scale;
+                }
+                softmax_inplace(&mut scores);
+                let out_s = &mut xattn[tq * d + h_off..tq * d + h_off + dh];
+                for tk in 0..n_m {
+                    let w = scores[tk];
+                    let v = &kv_all[tk * 2 * d + d + h_off..tk * 2 * d + d + h_off + dh];
+                    for i in 0..dh {
+                        out_s[i] += w * v[i];
+                    }
+                }
+            }
+        }
+        let mut tmp = vec![0f32; d];
+        for t in 0..n_q {
+            self.out_proj.apply(&xattn[t * d..(t + 1) * d], &mut tmp);
+            let row = &mut x[t * d..(t + 1) * d];
+            for i in 0..d {
+                row[i] += tmp[i];
+            }
+        }
+        self.self_blk.forward_inplace(x, n_q);
+    }
+}
+
 pub struct HamWav14Model {
     pub cfg: HamWav14Config,
     stem_c5: Conv1d,
@@ -36,29 +122,36 @@ pub struct HamWav14Model {
     pos_emb: Vec<f32>,
     enc_blocks: Vec<TransformerBlock>,
     enc_norm: LayerNorm,
+    prior_stem: Conv1d,
     fut_queries: Vec<f32>,
-    dec_q: Linear,
-    dec_kv: Linear,
-    dec_out: Linear,
+    dec_xblocks: Vec<CrossAttnBlock>,
     dec_blocks: Vec<TransformerBlock>,
     dec_norm: LayerNorm,
     wav_patch_head: Linear,
-    wav_ref0: Conv1d,
-    wav_ref2: Conv1d,
+    ref_in: Conv1d,
+    ref_d3: Conv1d,
+    ref_d9: Conv1d,
+    ref_out: Conv1d,
+    prior_gate_t: Vec<f32>,    // [14 * hor_n]
+    prior_gate_conf: Vec<f32>, // [14]
     vit_head0: Linear,
     vit_head2: Linear,
 }
 
 impl HamWav14Model {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let (cfg, mut t) = Tensors::parse::<HamWav14Config>(bytes, b"SWW1")?;
+        let (cfg, mut t) = Tensors::parse::<HamWav14Config>(bytes, b"SWW2")?;
         let d = cfg.d_model;
         let nh = cfg.n_heads;
         let mut enc_blocks = Vec::with_capacity(cfg.depth);
         for i in 0..cfg.depth {
             enc_blocks.push(TransformerBlock::load(&mut t, &format!("enc_blocks.{i}"), d, nh)?);
         }
-        let n_dec = (cfg.depth / 3).max(2);
+        let mut dec_xblocks = Vec::with_capacity(2);
+        for i in 0..2 {
+            dec_xblocks.push(CrossAttnBlock::load(&mut t, &format!("dec_xblocks.{i}"), d, nh)?);
+        }
+        let n_dec = (cfg.depth / 4).max(1);
         let mut dec_blocks = Vec::with_capacity(n_dec);
         for i in 0..n_dec {
             dec_blocks.push(TransformerBlock::load(&mut t, &format!("dec_blocks.{i}"), d, nh)?);
@@ -72,23 +165,115 @@ impl HamWav14Model {
             pos_emb: t.vec("pos_emb")?,
             enc_blocks,
             enc_norm: LayerNorm::load(&mut t, "enc_norm")?,
+            prior_stem: Conv1d::load(&mut t, "prior_stem")?,
             fut_queries: t.vec("fut_queries")?,
-            dec_q: Linear::load(&mut t, "dec_q")?,
-            dec_kv: Linear::load(&mut t, "dec_kv")?,
-            dec_out: Linear::load(&mut t, "dec_out")?,
+            dec_xblocks,
             dec_blocks,
             dec_norm: LayerNorm::load(&mut t, "dec_norm")?,
             wav_patch_head: Linear::load(&mut t, "wav_patch_head")?,
-            wav_ref0: Conv1d::load(&mut t, "wav_refine.0")?,
-            wav_ref2: Conv1d::load(&mut t, "wav_refine.2")?,
+            ref_in: Conv1d::load(&mut t, "ref_in")?,
+            ref_d3: Conv1d::load(&mut t, "ref_d3")?,
+            ref_d9: Conv1d::load(&mut t, "ref_d9")?,
+            ref_out: Conv1d::load(&mut t, "ref_out")?,
+            prior_gate_t: t.vec("prior_gate_t")?,
+            prior_gate_conf: t.vec("prior_gate_conf")?,
             vit_head0: Linear::load(&mut t, "vit_head.0")?,
             vit_head2: Linear::load(&mut t, "vit_head.2")?,
             cfg,
         })
     }
 
-    /// Forward matching `SwinusHAMWav14LModel.forward_onnx_tensors`.
-    /// `ctx_wav`, `ctx_obs`: channel-major `[14, ctx_n]`; `slow_cov`, `slow_obs`: `[7, ctx_s]`.
+    /// Exact mirror of `SwinusHAMWav14LModel.causal_beat_extrapolate`.
+    fn causal_beat_extrapolate(&self, ctx_wav: &[f32], ctx_obs: &[f32]) -> (Vec<f32>, [f32; N_WAV_CH], [f32; 2]) {
+        let ctx_n = self.cfg.ctx_n;
+        let hor_n = self.cfg.hor_n;
+        let tail_len = AC_WIN + LAG_MAX; // 455
+        let t0 = ctx_n - tail_len;
+
+        let mut ch_sw = [1.0f32; N_WAV_CH];
+        ch_sw[12] = 0.8f32.sqrt();
+        ch_sw[13] = 1.2f32.sqrt();
+
+        // Build weighted causal tail [14 * 455]
+        let mut tail = vec![0f32; N_WAV_CH * tail_len];
+        for c in 0..N_WAV_CH {
+            let sw = ch_sw[c];
+            for k in 0..tail_len {
+                let idx = c * ctx_n + t0 + k;
+                tail[c * tail_len + k] = ctx_wav[idx] * ctx_obs[idx] * sw;
+            }
+        }
+
+        let ref_off = tail_len - AC_WIN;
+        let mut ref_e = 0f32;
+        for c in 0..N_WAV_CH {
+            let base = c * tail_len + ref_off;
+            for k in 0..AC_WIN {
+                let v = tail[base + k];
+                ref_e += v * v;
+            }
+        }
+
+        let mut best_lag = LAG_MIN;
+        let mut best_r_eff = f32::NEG_INFINITY;
+        let mut best_r = 0f32;
+        for lag in LAG_MIN..=LAG_MAX {
+            let shf_off = ref_off - lag;
+            let mut dot = 0f32;
+            let mut shf_e = 0f32;
+            for c in 0..N_WAV_CH {
+                let rb = c * tail_len + ref_off;
+                let sb = c * tail_len + shf_off;
+                for k in 0..AC_WIN {
+                    let rv = tail[rb + k];
+                    let sv = tail[sb + k];
+                    dot += rv * sv;
+                    shf_e += sv * sv;
+                }
+            }
+            let denom = (ref_e * shf_e).sqrt().max(1e-5);
+            let r_ac = dot / denom;
+            let r_eff = r_ac - 0.0005 * ((lag - LAG_MIN) as f32);
+            if r_eff > best_r_eff {
+                best_r_eff = r_eff;
+                best_lag = lag;
+                best_r = r_ac;
+            }
+        }
+
+        let conf = if ref_e > 1e-2 { best_r.clamp(0.0, 1.0) } else { 0.0 };
+        let mut prior_valid = [0f32; N_WAV_CH];
+        let mut prior_wav = vec![0f32; N_WAV_CH * hor_n];
+        let conf_ok = if conf > 0.12 { 1.0 } else { 0.0 };
+        for c in 0..N_WAV_CH {
+            let mut obs_sum = 0f32;
+            for k in (ctx_n - 350)..ctx_n {
+                obs_sum += ctx_obs[c * ctx_n + k];
+            }
+            let pv = if (obs_sum / 350.0) > 0.50 { conf_ok } else { 0.0 };
+            prior_valid[c] = pv;
+            if pv <= 0.0 {
+                continue;
+            }
+            for t in 0..hor_n {
+                let ph = t % best_lag;
+                let i1 = (ctx_n as isize - best_lag as isize + ph as isize).clamp(0, (ctx_n - 1) as isize) as usize;
+                let i2 = (ctx_n as isize - 2 * best_lag as isize + ph as isize).clamp(0, (ctx_n - 1) as isize) as usize;
+                let i3 = (ctx_n as isize - 3 * best_lag as isize + ph as isize).clamp(0, (ctx_n - 1) as isize) as usize;
+                let cb = c * ctx_n;
+                let (v1, m1) = (ctx_wav[cb + i1], ctx_obs[cb + i1]);
+                let (v2, m2) = (ctx_wav[cb + i2], ctx_obs[cb + i2]);
+                let (v3, m3) = (ctx_wav[cb + i3], ctx_obs[cb + i3]);
+                let num = 0.55 * v1 * m1 + 0.30 * v2 * m2 + 0.15 * v3 * m3;
+                let den = 0.55 * m1 + 0.30 * m2 + 0.15 * m3;
+                prior_wav[c * hor_n + t] = if den > 0.10 { (num / den.max(1e-5)) * pv } else { 0.0 };
+            }
+        }
+        let beat_meta = [((best_lag as f32) - 100.0) / 40.0, conf];
+        (prior_wav, prior_valid, beat_meta)
+    }
+
+    /// Forward matching `SwinusHAMWav14LModel.forward_onnx_tensors` v2.
     pub fn forward(
         &self,
         ctx_wav: &[f32],
@@ -102,12 +287,12 @@ impl HamWav14Model {
         let hor_n = self.cfg.hor_n;
         let pl = self.cfg.patch_len;
         let d = self.cfg.d_model;
-        let nh = self.cfg.n_heads;
-        let dh = d / nh;
         let n_ctx_p = ctx_n / pl;
         let n_hor_p = hor_n / pl;
         let ctx_s = ctx_n / 125;
         let hor_s = hor_n / 125;
+
+        let (prior_wav, prior_valid, beat_meta) = self.causal_beat_extrapolate(ctx_wav, ctx_obs);
 
         // 1. Time-major [ctx_n, 28] input -> dual causal stems -> LayerNorm(96) -> strided patch Conv1d
         let mut x_tm = vec![0f32; ctx_n * (2 * N_WAV_CH)];
@@ -137,7 +322,7 @@ impl HamWav14Model {
         let mut tok = vec![0f32; n_ctx_p * d];
         self.stem_stride.apply_time_major(&hs, ctx_n, 0, 0, 1, pl, &mut tok);
 
-        // 2. Fuse slow clinical covariates + 14-bit presence + 5 anchor meta + pos_emb
+        // 2. Fuse slow clinical covariates + 14-bit presence + 5 anchor meta + 2 beat meta + pos_emb
         let anc_norm = [
             (anc_vec[0] - 80.0) / 25.0,
             (anc_vec[1] - 120.0) / 30.0,
@@ -145,7 +330,7 @@ impl HamWav14Model {
             (anc_vec[3] - 75.0) / 20.0,
             anc_vec[4],
         ];
-        let mut c_in = [0f32; 14 + N_WAV_CH + 5];
+        let mut c_in = [0f32; 14 + N_WAV_CH + 7];
         let mut c_out = vec![0f32; d];
         for p_idx in 0..n_ctx_p {
             let sec = p_idx / 5;
@@ -159,6 +344,8 @@ impl HamWav14Model {
             for k in 0..5 {
                 c_in[14 + N_WAV_CH + k] = anc_norm[k];
             }
+            c_in[14 + N_WAV_CH + 5] = beat_meta[0];
+            c_in[14 + N_WAV_CH + 6] = beat_meta[1];
             self.cov_proj.apply(&c_in, &mut c_out);
             let row = &mut tok[p_idx * d..(p_idx + 1) * d];
             let pe = &self.pos_emb[p_idx * d..(p_idx + 1) * d];
@@ -176,57 +363,27 @@ impl HamWav14Model {
         }
         let mem = tok;
 
-        // 4. Decoder cross-attention: 30 future queries -> 120 memory tokens
-        let mut fq = vec![0f32; n_hor_p * d];
+        // 4. Phase-locked prior stem + 2-layer Cross-Attention + Self-Attention Decoder
+        let mut pr_tm = vec![0f32; hor_n * (2 * N_WAV_CH)];
+        for t in 0..hor_n {
+            let row = &mut pr_tm[t * 2 * N_WAV_CH..(t + 1) * 2 * N_WAV_CH];
+            for c in 0..N_WAV_CH {
+                row[c] = prior_wav[c * hor_n + t];
+                row[N_WAV_CH + c] = prior_valid[c];
+            }
+        }
+        let mut prior_tok = vec![0f32; n_hor_p * d];
+        self.prior_stem.apply_time_major(&pr_tm, hor_n, 0, 0, 1, pl, &mut prior_tok);
+
+        let mut h_dec = vec![0f32; n_hor_p * d];
         let last_mem = &mem[(n_ctx_p - 1) * d..n_ctx_p * d];
         for t in 0..n_hor_p {
             for i in 0..d {
-                fq[t * d + i] = self.fut_queries[t * d + i] + last_mem[i];
+                h_dec[t * d + i] = self.fut_queries[t * d + i] + last_mem[i] + prior_tok[t * d + i];
             }
         }
-        let mut q_all = vec![0f32; n_hor_p * d];
-        for t in 0..n_hor_p {
-            self.dec_q.apply(&fq[t * d..(t + 1) * d], &mut q_all[t * d..(t + 1) * d]);
-        }
-        let mut kv_all = vec![0f32; n_ctx_p * 2 * d];
-        for t in 0..n_ctx_p {
-            self.dec_kv.apply(&mem[t * d..(t + 1) * d], &mut kv_all[t * 2 * d..(t + 1) * 2 * d]);
-        }
-
-        let scale = 1.0 / (dh as f32).sqrt();
-        let mut xattn = vec![0f32; n_hor_p * d];
-        let mut scores = vec![0f32; n_ctx_p];
-        for head in 0..nh {
-            let h_off = head * dh;
-            for tq in 0..n_hor_p {
-                let q = &q_all[tq * d + h_off..tq * d + h_off + dh];
-                for tk in 0..n_ctx_p {
-                    let k = &kv_all[tk * 2 * d + h_off..tk * 2 * d + h_off + dh];
-                    let mut dot = 0f32;
-                    for i in 0..dh {
-                        dot += q[i] * k[i];
-                    }
-                    scores[tk] = dot * scale;
-                }
-                softmax_inplace(&mut scores);
-                let out_s = &mut xattn[tq * d + h_off..tq * d + h_off + dh];
-                for tk in 0..n_ctx_p {
-                    let w = scores[tk];
-                    let v = &kv_all[tk * 2 * d + d + h_off..tk * 2 * d + d + h_off + dh];
-                    for i in 0..dh {
-                        out_s[i] += w * v[i];
-                    }
-                }
-            }
-        }
-        let mut h_dec = fq;
-        let mut tmp = vec![0f32; d];
-        for t in 0..n_hor_p {
-            self.dec_out.apply(&xattn[t * d..(t + 1) * d], &mut tmp);
-            let row = &mut h_dec[t * d..(t + 1) * d];
-            for i in 0..d {
-                row[i] += tmp[i];
-            }
+        for xblk in &self.dec_xblocks {
+            xblk.forward_inplace(&mut h_dec, n_hor_p, &mem, n_ctx_p);
         }
         for blk in &self.dec_blocks {
             blk.forward_inplace(&mut h_dec, n_hor_p);
@@ -235,8 +392,9 @@ impl HamWav14Model {
             self.dec_norm.apply_inplace(&mut h_dec[t * d..(t + 1) * d]);
         }
 
-        // 5. Seam-free 14-ch waveform head + residual Conv1d refiner
+        // 5. Seam-free 14-ch waveform head + 110-sample dilated cross-channel refiner
         let c42 = N_WAV_CH * 3;
+        let c70 = N_WAV_CH * 5;
         let mut w_tm = vec![0f32; hor_n * c42];
         let mut wp = vec![0f32; c42 * pl];
         for p_idx in 0..n_hor_p {
@@ -247,29 +405,53 @@ impl HamWav14Model {
                 }
             }
         }
-        let mut ref_mid = vec![0f32; hor_n * self.wav_ref0.c_out];
-        self.wav_ref0.apply_time_major(&w_tm, hor_n, 3, 3, 1, 1, &mut ref_mid);
-        for v in ref_mid.iter_mut() {
+        let mut ref_x = vec![0f32; hor_n * c70];
+        for t in 0..hor_n {
+            let dst = &mut ref_x[t * c70..(t + 1) * c70];
+            dst[..c42].copy_from_slice(&w_tm[t * c42..(t + 1) * c42]);
+            for c in 0..N_WAV_CH {
+                dst[c42 + c] = prior_wav[c * hor_n + t];
+                dst[c42 + N_WAV_CH + c] = prior_valid[c];
+            }
+        }
+        let cref = self.ref_in.c_out;
+        let mut hr = vec![0f32; hor_n * cref];
+        self.ref_in.apply_time_major(&ref_x, hor_n, 3, 3, 1, 1, &mut hr);
+        for v in hr.iter_mut() {
             *v = gelu(*v);
         }
+        let mut htmp = vec![0f32; hor_n * cref];
+        self.ref_d3.apply_time_major(&hr, hor_n, 9, 9, 3, 1, &mut htmp);
+        for i in 0..hr.len() {
+            hr[i] += gelu(htmp[i]);
+        }
+        self.ref_d9.apply_time_major(&hr, hor_n, 27, 27, 9, 1, &mut htmp);
+        for i in 0..hr.len() {
+            hr[i] += gelu(htmp[i]);
+        }
         let mut ref_out = vec![0f32; hor_n * c42];
-        self.wav_ref2.apply_time_major(&ref_mid, hor_n, 2, 2, 1, 1, &mut ref_out);
+        self.ref_out.apply_time_major(&hr, hor_n, 2, 2, 1, 1, &mut ref_out);
         for i in 0..w_tm.len() {
             w_tm[i] += ref_out[i];
         }
 
-        // Pack non-crossing [14, hor_n, 3] = (q10, q50, q90)
+        // Pack non-crossing [14, hor_n, 3] = (q10, q50, q90) with gated periodic skip!
         let mut fut_wav_q3 = vec![0f32; N_WAV_CH * hor_n * 3];
+        let conf_shift = beat_meta[1] - 0.5;
         for c in 0..N_WAV_CH {
+            let pv = prior_valid[c];
+            let gc = self.prior_gate_conf[c] * conf_shift;
             for t in 0..hor_n {
                 let w0 = w_tm[t * c42 + c * 3];
                 let w1 = w_tm[t * c42 + c * 3 + 1];
                 let w2 = w_tm[t * c42 + c * 3 + 2];
-                let lo = w1 - softplus(w0 - 1.0);
-                let hi = w1 + softplus(w2 - 1.0);
+                let gate = sigmoid(self.prior_gate_t[c * hor_n + t] + gc) * pv;
+                let med = gate * prior_wav[c * hor_n + t] + w1;
+                let lo = med - softplus(w0 - 1.0);
+                let hi = med + softplus(w2 - 1.0);
                 let idx = (c * hor_n + t) * 3;
                 fut_wav_q3[idx] = lo;
-                fut_wav_q3[idx + 1] = w1;
+                fut_wav_q3[idx + 1] = med;
                 fut_wav_q3[idx + 2] = hi;
             }
         }

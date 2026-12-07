@@ -28,6 +28,9 @@ fi
 if [ -n "${SWINUS_WAV_12LEAD_DIR:-}" ]; then
   EXTRA+=(--wav-12lead-dir "${SWINUS_WAV_12LEAD_DIR}")
 fi
+if [ -n "${SWINUS_TEACHER_CKPT:-}" ]; then
+  EXTRA+=(--teacher-ckpt "${SWINUS_TEACHER_CKPT}" --kd-weight "${SWINUS_KD_W:-0.45}")
+fi
 if [ "${SWINUS_EXPORT_ONNX:-0}" = "1" ]; then
   EXTRA+=(--export-onnx)
 fi
