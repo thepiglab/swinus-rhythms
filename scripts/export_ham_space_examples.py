@@ -20,14 +20,13 @@ from typing import Any
 
 import numpy as np
 
+from swinus_rhythms.ingest.build_ham_12lead import CANONICAL_12_LEADS
+from swinus_rhythms.ingest.build_unified_ham import HAM_24_CHANNELS, WAV_COV_CHANNELS
 from swinus_rhythms.schema import (
     ABP_INT16_SCALE_MMHG,
-    CANONICAL_12_LEADS,
     ECG_INT16_SCALE_MV,
-    HAM_24_CHANNELS,
     INT16_MISSING,
     PPG_INT16_SCALE_UNIT,
-    WAV_COV_CHANNELS,
 )
 
 # Strictly whitelisted permissive licenses ONLY (no DUA/credentialed/non-commercial datasets!)

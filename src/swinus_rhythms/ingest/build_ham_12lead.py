@@ -1,7 +1,7 @@
 """Download (via anonymous AWS S3 `physionet-open`) & build `wav_125hz_12lead` for `Swinus Rhythms HAM-14L`.
 
 Creates a zero-leakage, patient-disjoint 125 Hz canonical 12-lead ECG store (`[I, II, III, aVR, aVL, aVF, V1..V6]`,
-int16 scaled by `ECG_INT16_SCALE_MV = 1000.0`, missing = `INT16_MISSING`) combining 4 global clinical cohorts:
+int16 scaled by `ECG_INT16_SCALE_MV = 0.002` mV/unit (500 units/mV), missing = `INT16_MISSING`) combining 4 global clinical cohorts:
   1. `ptb_xl` (`CC BY 4.0`, S3 `ptb-xl/1.0.3`, 21,799 × 10s 12-lead ECGs, 18,885 patients, official `strat_fold` 1-8/9/10)
   2. `mimic_iv_ecg` (local read-only mirror via `--mimic-ecg-dir` / `$SWINUS_MIMIC_IV_ECG_DIR`, curated patient-diverse 60,000 × 10s
      12-lead ECGs, HARD-EXCLUDING 100% of `mimic4wdb` subjects to preserve zero-shot `ext_mimic4`!)
