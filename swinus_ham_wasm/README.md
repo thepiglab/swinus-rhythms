@@ -9,7 +9,11 @@ Pure-Rust, zero-ML-runtime WebAssembly inference engine (`~288 KB` `.wasm`) for 
    - **Inputs**: 125 Hz canonical 14-channel cardiac space (`12-Lead ECG [I, II, III, aVR, aVL, aVF, V1..V6] + PPG + ABP`, any 1/2/6/12-lead or modality subset, right-aligned `6s..24s` context) + 7 slow 1 Hz bedside covariates.
    - **Causal Beat-Phase Prior**: `SWW2` uses strictly causal integer-lag autocorrelation; `SWW3` upgrades to per-channel mean-centered QRS-derivative autocorrelation, parabolic sub-sample RR interpolation (`±0.4 ms`), fractional 2-beat resampling, and 4 causal cardiac-cycle Fourier phase harmonics.
    - **Outputs**: Non-crossing `(q10, q50, q90)` future waveforms across all 14 channels (trained with Einthoven & Goldberger physics consistency) + per-second coherent `MAP/SBP/DBP/HR`.
-   - **Verified Real-Weight Parity**: `swinus-ham-wav14l-14m-edge-v2.bin` (`18.12 MB` FP16) matches PyTorch FP16 to **`max_abs_diff = 0.000008`** across all `31,548` outputs (`35.3 ms` load, `110.2 ms` single-thread Rust CPU inference).
+   - **Verified Real-Weight Parity** (PyTorch FP16 vs pure Rust, single-thread CPU):
+     - `swinus-ham-edge-14m-10s.bin` (`20.91 MB` `SWH2`): `10,449` outputs, **`max_abs_diff = 0.000671`** (`2.6 ppm`), `26.6 ms` load / **`24.8 ms`** infer
+     - `swinus-ham-edge-14m-1m-v2.bin` (`13.77 MB` `SWH2`): `3,489` outputs, **`max_abs_diff = 0.000549`** (`1.2 ppm`), `18.2 ms` load / **`35.5 ms`** infer
+     - `swinus-ham-edge-14m-4h-v2.bin` (`24.50 MB` `SWH2`): `13,929` outputs, **`max_abs_diff = 0.000580`** (`1.6 ppm`), `31.4 ms` load / **`36.6 ms`** infer
+     - `swinus-ham-wav14l-14m-edge-v3.bin` (`18.17 MB` `SWW3`): `31,548` outputs, **`max_abs_diff = 0.000049`**, `32.2 ms` load / **`110.6 ms`** infer
 
 ## Build & Verify PyTorch Parity
 ```bash

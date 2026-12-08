@@ -26,9 +26,9 @@
 ### 2. Custom Runtimes & Optimization
 - **Pure-Rust WebAssembly Inference Engine (`swinus_ham_wasm/`):**
   - Compiles both `HamTrendEngine` (`SWH2`, 24-channel any-subset forecaster) and `HamWav14LEngine` (`SWW2` / `SWW3`, 14-channel 125 Hz 12-lead ECG + PPG + ABP forecaster with causal sub-sample beat-phase prior) into a single **~288 KB `.wasm` binary** with **zero external ML runtime dependencies** (no ONNX Runtime, no PyTorch, no WebGPU required).
-  - FP16 binary weight exporter (`scripts/export_ham_wasm.py`) with automated PyTorch-vs-Rust parity tests (`swinus_ham_wasm/tests/parity.rs`) verified to **`8e-6`** max absolute error on the real trained `18.12 MB` `swinus-ham-wav14l-14m-edge-v2` binary (`110 ms` single-thread Rust CPU inference).
+  - FP16 binary weight exporter (`scripts/export_ham_wasm.py`) with automated PyTorch-vs-Rust parity tests (`swinus_ham_wasm/tests/parity.rs`) verified across all four distilled models: `swinus-ham-wav14l-14m-edge-v3` (`18.17 MB` `SWW3`, **`4.9e-5`** max abs error, `111 ms`), `swinus-ham-edge-14m-1m-v2` (`13.77 MB` `SWH2`, **`5.5e-4`** max abs error / `1.2 ppm`, `35.5 ms`), `swinus-ham-edge-14m-4h-v2` (`24.50 MB` `SWH2`, **`5.8e-4`** max abs error / `1.6 ppm`, `36.6 ms`), and `swinus-ham-edge-14m-10s` (`20.91 MB` `SWH2`, **`6.7e-4`** max abs error / `2.6 ppm`, `24.8 ms`).
 - **Selective INT8 ONNX Edge Export:**
-  - Compact `~9.8–11.3 MB` quantized CPU models running in `~2.2–3.3 ms` single-thread CPU latency (`swinus_edge.py`).
+  - Compact `10.4–15.9 MB` quantized CPU models running in `3.3–11.3 ms` single-thread CPU latency (`swinus_ham_trend.py`, `swinus_ham_wav.py`).
 - **Custom Second-Order / Orthogonalized Optimizers (`src/swinus_rhythms/optim/`):**
   - **Cautious NorMuon** (`muon.py`) with Polar Express Newton-Schulz orthogonalization and neuron-wise adaptive normalization.
   - **SOAP** (`soap.py`) Kronecker-factored Shampoo-Adam preconditioner with numerically stabilized eigendecomposition fallback.
@@ -47,13 +47,14 @@ Selected single-model validation checkpoints from `runs_metrics/` (composite hem
 | Cadence / Task | Model (Single Model, No Ensembles) | Val `COMP` | Invasive `MAP` CRPS / MAE + Multimodal Targets | Deployment Footprint |
 |---|---|---:|---:|---|
 | `10s` (`4h -> +30m`) | **`swinus-ham-trend-1.5b-10s`** | **`4.2914`** | `INV`: `4.121 / 6.80 mmHg`, `HR=4.11`, `ST=0.021 mV`, `QRS=6.06 ms` (`CUFF+ECG 4.547`) | 24-ch HAM Server GPU (`1.5B` DoRA) |
+| `10s` (`4h -> +30m`) | `swinus-ham-trend-60m-deltanet-10s` | `4.6380` | `INV`: `4.395` (`< NO_ECG 4.412`), `HR=4.44`, `ST=0.021 mV`, `QRS=6.28 ms` | Pure-scratch Gated DeltaNet (`60M`) |
+| `10s` (`4h -> +30m`) | **`swinus-ham-edge-14m-10s`** | **`4.6595`** | `INV`: `4.389 / 7.21 mmHg` (`< NO_ECG 4.393`), `HR=4.54`, `ST=0.022 mV`, `QRS=6.32 ms` | **`14.0 MB` INT8 (`3.3 ms` CPU)** / **`20.9 MB` Rust-WASM `SWH2`** (`24.8 ms`) |
 | `10s` (`4h -> +30m`) | `swinus-chronos3-1.5b-lc4h-10s` | `4.4265` | `4.2279` / `6.92 mmHg` (prior BP-only baseline) | Server GPU |
-| `10s` (`4h -> +30m`) | `swinus-edge-14m-v3-10s` | `4.5131` | Distilled BP-only edge student | `11.3 MB` INT8 (`3.3 ms` CPU) |
 | `1m` (`24h -> +1h`) | **`swinus-ham-trend-209m-1m-cos1k`** | **`3.5345`** | `INV`: `3.405 / 5.39 mmHg` (`cov90=0.908`), `HR=3.23`, `ST=0.024 mV`, `PTT=20.6 ms` | **Apache-2.0** 24-ch HAM (`211M`) |
-| `1m` (`24h -> +1h`) | **`swinus-ham-edge-14m-1m`** | **`3.6340`** | `INV`: `3.543 / 5.64 mmHg` (beats old `1.5B`!), `HR=3.34`, `ST=0.021 mV`, `QRS=5.58 ms` | **`10.4 MB` INT8 (`4.9 ms` CPU)** / Rust-WASM `SWH2` |
+| `1m` (`24h -> +1h`) | **`swinus-ham-edge-14m-1m-v2`** | **`3.5738`** | `INV`: `3.450 / 5.48 mmHg` (**`cov90=0.900`**, beats old `1.5B` by `-0.196`!), `HR=3.36`, `ST=0.021 mV`, `QRS=5.70 ms` | **`10.4 MB` INT8 (`4.1 ms` CPU)** / **`13.8 MB` Rust-WASM `SWH2`** (`35.5 ms`) |
 | `1m` (`24h -> +1h`) | `swinus-chronos3-1.5b-lc24h-1m-v2` | `3.7693` | `3.6785` / `5.98 mmHg` (prior BP-only baseline) | Server GPU (`Onset65 0.863`) |
 | `4h` (`24h -> +4h`) | **`swinus-ham-trend-209m-4h-cos900`** | **`4.3817`** | `INV`: `4.290 / 6.99 mmHg` (`cov90=0.894`, beats `NO_ECG 4.312`), `HR=4.65`, `PTT=21.0 ms` | **Apache-2.0** 24-ch HAM (`211M`) |
-| `4h` (`24h -> +4h`) | `swinus-ham-trend-209m-4h` | `4.4991` | `INV`: `4.415 / 7.24 mmHg` (beats `NO_ECG 4.441`), `HR=4.75`, `ST=0.029 mV`, `PTT=20.5 ms` | Apache-2.0 24-ch HAM (`211M`) |
+| `4h` (`24h -> +4h`) | **`swinus-ham-edge-14m-4h-v2`** | **`4.4440`** | `INV`: `4.384 / 7.08 mmHg` (beats old `1.5B` by `-0.076`!), `HR=4.77`, `ST=0.028 mV`, `QRS=6.89 ms`, `PTT=23.3 ms` | **`15.9 MB` INT8 (`4.8 ms` CPU)** / **`24.5 MB` Rust-WASM `SWH2`** (`36.6 ms`) |
 | `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend (prior BP-only baseline) | Server GPU |
 | `125 Hz` (`12L ECG+PPG+ABP`) | **`swinus-ham-wav14l-14m-edge-v3`** | **`4.1157`** | `ICU_ALL`: `abpMAE=7.89`, `II_r2s=0.544`, `ppg_r=0.682`; `12L`: `r2s=0.424`, `1L->12L=0.352`, `2L->12L=0.370` (`Einth=0.0075 mV`) | **`14.1 MB` INT8 (`11.3 ms` CPU)** / **`18.2 MB` Rust-WASM `SWW3`** (`4.9e-5` parity) |
 | `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-55m-v3` | `4.2033` | `ICU_ALL`: `abpMAE=7.90`, `II_r2s=0.544`; `12L`: `r2s=0.423`, `1L->12L=0.351` (`Einth=0.0069 mV`) | Teacher waveform model (`48.9M`) |

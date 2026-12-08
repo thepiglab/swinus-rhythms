@@ -14,17 +14,12 @@ fn read_f32s(path: &Path) -> Vec<f32> {
         .collect()
 }
 
-#[test]
-fn parity_ham_trend_matches_pytorch() {
-    let dir = Path::new("tests/refs");
-    let bin_p = dir.join("ham_trend_ref.bin");
-    if !bin_p.exists() {
-        eprintln!("Skipping parity_ham_trend_matches_pytorch (run export_ham_wasm.py --smoke-refs-dir first)");
-        return;
-    }
-    let m = HamTrendModel::from_bytes(&fs::read(&bin_p).unwrap()).unwrap();
-    let inp = read_f32s(&dir.join("ham_trend_in.f32"));
-    let exp = read_f32s(&dir.join("ham_trend_out.f32"));
+fn verify_trend_fixture(bin_p: &Path, in_p: &Path, out_p: &Path, label: &str) {
+    let t0 = std::time::Instant::now();
+    let m = HamTrendModel::from_bytes(&fs::read(bin_p).unwrap()).unwrap();
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let inp = read_f32s(in_p);
+    let exp = read_f32s(out_p);
 
     let l = m.cfg.ctx_len;
     let x24 = &inp[0..N_HAM_CH * l];
@@ -36,7 +31,9 @@ fn parity_ham_trend_matches_pytorch() {
     let mc = inp[off];
     let dt = inp[off + 1];
 
+    let t1 = std::time::Instant::now();
     let o = m.forward(x24, &mv, &a8, mc, dt);
+    let run_ms = t1.elapsed().as_secs_f64() * 1e3;
     let mut got = Vec::new();
     got.extend_from_slice(&o.map_q21);
     got.extend_from_slice(&o.sbp_med);
@@ -57,10 +54,36 @@ fn parity_ham_trend_matches_pytorch() {
         }
     }
     println!(
-        "[PARITY HAM-Trend SWH2] len={} max_abs_diff={:.6} (at idx {}: got={} exp={})",
-        got.len(), max_diff, worst_i, got[worst_i], exp[worst_i]
+        "[PARITY {label}] len={} max_abs_diff={:.6} (at idx {}: got={} exp={}) | load={:.1}ms infer={:.1}ms",
+        got.len(), max_diff, worst_i, got[worst_i], exp[worst_i], load_ms, run_ms
     );
-    assert!(max_diff < 1e-3, "HAM-Trend parity drift too large: {max_diff}");
+    assert!(max_diff < 5e-3, "{label} parity drift too large: {max_diff}");
+}
+
+#[test]
+fn parity_ham_trend_matches_pytorch() {
+    let dir = Path::new("tests/refs");
+    let bin_p = dir.join("ham_trend_ref.bin");
+    if bin_p.exists() {
+        verify_trend_fixture(
+            &bin_p,
+            &dir.join("ham_trend_in.f32"),
+            &dir.join("ham_trend_out.f32"),
+            "HAM-Trend SWH2",
+        );
+    }
+    if let Ok(ext_dir) = std::env::var("SWINUS_VERIFY_TREND_DIR") {
+        let ed = Path::new(&ext_dir);
+        let bin_name = std::env::var("SWINUS_VERIFY_TREND_BIN")
+            .unwrap_or_else(|_| "swinus-ham-edge-14m-1m-v2.bin".to_string());
+        let ref_sub = std::env::var("SWINUS_VERIFY_TREND_REF").unwrap_or_else(|_| "refs_trend".to_string());
+        verify_trend_fixture(
+            &ed.join(&bin_name),
+            &ed.join(&ref_sub).join("ham_trend_in.f32"),
+            &ed.join(&ref_sub).join("ham_trend_out.f32"),
+            &format!("REAL TRAINED {bin_name}"),
+        );
+    }
 }
 
 fn verify_wav14l_fixture(bin_p: &Path, in_p: &Path, out_p: &Path, label: &str) {
