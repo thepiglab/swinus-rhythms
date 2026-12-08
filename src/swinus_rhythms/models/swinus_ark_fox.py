@@ -107,6 +107,118 @@ class FoXTransformerBlock(nn.Module):
         return x
 
 
+class SparseSwiGLUMoE(nn.Module):
+    """Unbiased Top-k Sparse SwiGLU Mixture-of-Experts with 1 shared dense expert.
+
+    ZERO frequency, timescale, or signal bias is injected into the router — the linear gate
+    freely learns whether experts specialize across fast spikes, medium ramps, slow baselines,
+    drug boluses, ventilator changes, or ECG shifts. Only a mild Switch load-balancing auxiliary
+    term is used to prevent dead-expert collapse.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_experts: int = 8,
+        top_k: int = 2,
+        expert_mult: float = 1.25,
+        shared_mult: float = 1.25,
+        drop: float = 0.06,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.n_experts = int(n_experts)
+        self.top_k = int(min(top_k, n_experts))
+        self.shared = SwiGLUFFN(d_model, hidden_mult=shared_mult, drop=drop)
+        self.experts = nn.ModuleList([SwiGLUFFN(d_model, hidden_mult=expert_mult, drop=drop) for _ in range(self.n_experts)])
+        self.gate = nn.Linear(d_model, self.n_experts, bias=False)
+        nn.init.normal_(self.gate.weight, 0.0, 0.02)
+
+        self.last_aux_loss: Tensor | None = None
+        self.last_router_probs: Tensor | None = None  # [B, T, E]
+        self.last_topk_idx: Tensor | None = None      # [B, T, k]
+
+    def forward(self, x: Tensor) -> Tensor:
+        B, T, D = x.shape
+        logits = self.gate(x.float())  # [B, T, E]
+        probs = torch.softmax(logits, dim=-1)  # [B, T, E]
+        top_w, top_i = torch.topk(probs, k=self.top_k, dim=-1)  # [B, T, k]
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+
+        # Unbiased Switch load-balancing auxiliary loss: E * sum_e (frac_routed_e * mean_prob_e)
+        one_hot = F.one_hot(top_i, num_classes=self.n_experts).float().sum(dim=-2) / float(self.top_k)  # [B, T, E]
+        frac = one_hot.mean(dim=(0, 1))
+        mean_p = probs.mean(dim=(0, 1))
+        self.last_aux_loss = float(self.n_experts) * (frac * mean_p).sum()
+        self.last_router_probs = probs
+        self.last_topk_idx = top_i
+
+        # Exact batched sparse dispatch over E experts (fast for E=8 on edge d_model=256!)
+        y_routed = torch.zeros_like(x)
+        x_flat = x.reshape(B * T, D)
+        top_i_f = top_i.reshape(B * T, self.top_k)
+        top_w_f = top_w.reshape(B * T, self.top_k).to(x.dtype)
+        y_flat = y_routed.reshape(B * T, D)
+        for e_idx, exp in enumerate(self.experts):
+            mask_e = (top_i_f == e_idx)  # [N, k]
+            if not bool(mask_e.any()):
+                continue
+            tok_ids, slot_ids = torch.where(mask_e)
+            y_e = exp(x_flat[tok_ids])
+            w_e = top_w_f[tok_ids, slot_ids].unsqueeze(-1)
+            y_flat.index_add_(0, tok_ids, y_e * w_e)
+
+        return self.shared(x) + y_flat.reshape(B, T, D)
+
+
+class FoXMoETransformerBlock(nn.Module):
+    """`FoX` Causal Forgetting Attention + Unbiased Sparse SwiGLU Mixture-of-Experts FFN."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        n_experts: int = 8,
+        top_k: int = 2,
+        drop: float = 0.06,
+        init_forget_bias: float = 2.5,
+    ):
+        super().__init__()
+        self.attn_blk = FoXTransformerBlock(d_model=d_model, n_heads=n_heads, drop=drop, init_forget_bias=init_forget_bias)
+        # Replace dense FFN with unbiased SparseSwiGLUMoE while keeping FoX attention identical
+        self.attn_blk.ffn = SparseSwiGLUMoE(d_model=d_model, n_experts=n_experts, top_k=top_k, drop=drop)
+
+    @property
+    def moe(self) -> SparseSwiGLUMoE:
+        assert isinstance(self.attn_blk.ffn, SparseSwiGLUMoE)
+        return self.attn_blk.ffn
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.attn_blk(x)
+
+
+def compute_moe_aux_loss(model: nn.Module, aux_weight: float = 0.02) -> tuple[Tensor, dict[str, float]]:
+    """Aggregate unbiased Switch load-balancing loss and router entropy across all MoE layers."""
+    moes = [m for m in model.modules() if isinstance(m, SparseSwiGLUMoE)]
+    if not moes:
+        dev = next(model.parameters()).device
+        return torch.zeros((), device=dev), {}
+    aux_terms = [m.last_aux_loss for m in moes if m.last_aux_loss is not None]
+    if not aux_terms:
+        dev = next(model.parameters()).device
+        return torch.zeros((), device=dev), {}
+    l_bal = sum(aux_terms) / float(len(aux_terms))
+    ents = []
+    for m in moes:
+        if m.last_router_probs is not None:
+            p = m.last_router_probs.clamp_min(1e-9)
+            ents.append(float((-(p * torch.log(p)).sum(dim=-1).mean() / math.log(float(m.n_experts))).item()))
+    return float(aux_weight) * l_bal, {
+        "moe_bal": round(float(l_bal.item()), 4),
+        "moe_ent": round(sum(ents) / max(len(ents), 1), 4),
+    }
+
+
 @dataclass
 class ArkStreamState:
     """Persistent streaming state for O(1)-per-tick `ArkRoutedAttentionBlock.step()` (Algs. 7 & 8)."""

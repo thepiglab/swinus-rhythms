@@ -42,6 +42,9 @@ fi
   --patch-len "${SWINUS_PATCH_LEN:-12}" \
   --edge-mixer "${SWINUS_EDGE_MIXER:-standard}" \
   --ark-kv-frac "${SWINUS_ARK_KV_FRAC:-0.15}" \
+  --moe-experts "${SWINUS_MOE_EXPERTS:-8}" \
+  --moe-top-k "${SWINUS_MOE_TOPK:-2}" \
+  --moe-aux-w "${SWINUS_MOE_AUX_W:-0.02}" \
   --drop "${SWINUS_DROP:-0.08}" \
   --train-last-layers "${SWINUS_TRAIN_LAST:-6}" \
   --dora-rank "${SWINUS_DORA_R:-16}" \

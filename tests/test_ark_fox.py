@@ -14,7 +14,9 @@ import torch
 from swinus_rhythms.models.swinus_ark_fox import (
     ArkRoutedAttentionBlock,
     ArkRouterLossController,
+    FoXMoETransformerBlock,
     FoXTransformerBlock,
+    compute_moe_aux_loss,
 )
 from swinus_rhythms.models.swinus_ham_v2 import _ham_v2_antilag_loss
 from swinus_rhythms.models.swinus_ham_v3 import (
@@ -118,10 +120,11 @@ def test_ark_autograd_edge_cases_and_router_isolation() -> None:
 def test_ham_v3_edge_fox_and_ark_end_to_end() -> None:
     torch.manual_seed(42)
     B, L, H = 4, 72, 24  # 2 rolling-origin pairs!
-    for mixer in ("fox", "ark"):
+    for mixer in ("fox", "ark", "fox_moe"):
         model = SwinusHAMv3Edge(
             ctx_len=L, hor_len=H, patch_len=12, d_model=64, depth=2, n_heads=4,
             recent_len=32, drop=0.0, edge_mixer=mixer, ark_kv_frac=0.20,
+            moe_experts=4, moe_top_k=2,
         ).train()
         ark_ctrl = ArkRouterLossController(target_kv_frac=0.20) if mixer == "ark" else None
 
@@ -157,6 +160,10 @@ def test_ham_v3_edge_fox_and_ark_end_to_end() -> None:
             l_ark, ark_stats = ark_ctrl.compute(model, update_lambda=True)
             loss = loss + l_ark
             parts.update(ark_stats)
+        if mixer == "fox_moe":
+            l_moe, moe_stats = compute_moe_aux_loss(model, aux_weight=0.02)
+            loss = loss + l_moe
+            parts.update(moe_stats)
         loss.backward()
         assert torch.isfinite(loss), f"Non-finite loss for mixer={mixer}"
         for name, p in model.named_parameters():

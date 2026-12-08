@@ -44,7 +44,10 @@ from swinus_rhythms.metrics import auroc_auprc
 from swinus_rhythms.models.swinus_ark_fox import (
     ArkRoutedAttentionBlock,
     ArkRouterLossController,
+    FoXMoETransformerBlock,
     FoXTransformerBlock,
+    SparseSwiGLUMoE,
+    compute_moe_aux_loss,
 )
 from swinus_rhythms.models.swinus_baselines_zs import evaluate_predictions_full
 from swinus_rhythms.models.swinus_edge import EdgeTransformerBlock
@@ -433,8 +436,10 @@ class SwinusHAMv3Edge(nn.Module):
         n_heads: int = 8,
         recent_len: int = 128,
         drop: float = 0.06,
-        edge_mixer: str = "standard",  # standard | fox | ark
+        edge_mixer: str = "standard",  # standard | fox | ark | fox_moe
         ark_kv_frac: float = 0.15,
+        moe_experts: int = 8,
+        moe_top_k: int = 2,
     ):
         super().__init__()
         self.ctx_len = ctx_len
@@ -453,6 +458,11 @@ class SwinusHAMv3Edge(nn.Module):
         self.pos_emb = nn.Parameter(torch.randn(1, n_patches, d_model) * 0.02)
         if self.edge_mixer == "fox":
             self.blocks = nn.ModuleList([FoXTransformerBlock(d_model, n_heads, drop=drop) for _ in range(depth)])
+        elif self.edge_mixer == "fox_moe":
+            self.blocks = nn.ModuleList([
+                FoXMoETransformerBlock(d_model, n_heads, n_experts=moe_experts, top_k=moe_top_k, drop=drop)
+                for _ in range(depth)
+            ])
         elif self.edge_mixer == "ark":
             self.blocks = nn.ModuleList([
                 ArkRoutedAttentionBlock(d_model, n_heads, n_kv_heads=max(1, n_heads // 2), target_kv_frac=ark_kv_frac, drop=drop)
@@ -1128,6 +1138,8 @@ def build_ham_v3_model(
     device: torch.device,
     edge_mixer: str = "standard",
     ark_kv_frac: float = 0.15,
+    moe_experts: int = 8,
+    moe_top_k: int = 2,
 ) -> tuple[nn.Module, list[dict[str, Any]]]:
     if arch == "ham_v3_timestral":
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1198,6 +1210,7 @@ def build_ham_v3_model(
             ctx_len=ctx_len, hor_len=hor_len, patch_len=patch_len,
             d_model=d_model, depth=depth, n_heads=n_heads, drop=drop,
             edge_mixer=edge_mixer, ark_kv_frac=ark_kv_frac,
+            moe_experts=moe_experts, moe_top_k=moe_top_k,
         ).to(device)
         return model, [{"named_params": list(model.named_parameters()), "group_tag": "head"}]
 
@@ -1225,6 +1238,8 @@ def load_ham_v3_checkpoint(ckpt_path: Path, device: torch.device) -> nn.Module:
         device=device,
         edge_mixer=str(cfg.get("edge_mixer", "standard")),
         ark_kv_frac=float(cfg.get("ark_kv_frac", 0.15)),
+        moe_experts=int(cfg.get("moe_experts", 8)),
+        moe_top_k=int(cfg.get("moe_top_k", 2)),
     )
     mod.load_state_dict(ck["state_dict"], strict=False)
     for p in mod.parameters():
@@ -1254,8 +1269,11 @@ def main() -> None:
     ap.add_argument("--depth", type=int, default=5)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--patch-len", type=int, default=12)
-    ap.add_argument("--edge-mixer", choices=("standard", "fox", "ark"), default="standard")
+    ap.add_argument("--edge-mixer", choices=("standard", "fox", "ark", "fox_moe"), default="standard")
     ap.add_argument("--ark-kv-frac", type=float, default=0.15)
+    ap.add_argument("--moe-experts", type=int, default=8)
+    ap.add_argument("--moe-top-k", type=int, default=2)
+    ap.add_argument("--moe-aux-w", type=float, default=0.02)
     ap.add_argument("--drop", type=float, default=0.08)
     ap.add_argument("--train-last-layers", type=int, default=6)
     ap.add_argument("--dora-rank", type=int, default=16)
@@ -1308,6 +1326,7 @@ def main() -> None:
         drop=args.drop, train_last_layers=args.train_last_layers, dora_rank=args.dora_rank,
         dora_alpha=args.dora_alpha, dora_scope=args.dora_scope, dora_dropout=args.dora_dropout, device=device,
         edge_mixer=args.edge_mixer, ark_kv_frac=args.ark_kv_frac,
+        moe_experts=args.moe_experts, moe_top_k=args.moe_top_k,
     )
     ark_ctrl = ArkRouterLossController(target_kv_frac=args.ark_kv_frac) if args.edge_mixer == "ark" else None
     if args.init_from_v2_ckpt is not None:
@@ -1388,6 +1407,10 @@ def main() -> None:
                     l_ark, ark_stats = ark_ctrl.compute(model, update_lambda=True)
                     loss = loss + l_ark
                     parts_last.update(ark_stats)
+                if args.edge_mixer == "fox_moe":
+                    l_moe, moe_stats = compute_moe_aux_loss(model, aux_weight=args.moe_aux_w)
+                    loss = loss + l_moe
+                    parts_last.update(moe_stats)
             if not torch.isfinite(loss):
                 ok_step = False
                 break
@@ -1422,6 +1445,8 @@ def main() -> None:
             ark_msg = ""
             if ark_ctrl is not None and "ark_kv_frac" in parts_last:
                 ark_msg = f" ark_kv={parts_last['ark_kv_frac']:.3f} ark_kl={parts_last['ark_kl']:.3f} lam={parts_last['ark_lam']:.2f}"
+            elif args.edge_mixer == "fox_moe" and "moe_bal" in parts_last:
+                ark_msg = f" moe_bal={parts_last['moe_bal']:.3f} moe_ent={parts_last['moe_ent']:.3f}"
             print(
                 f"  [{args.model_name}] step={step}/{args.steps} loss={acc_loss:.4f} map={parts_last.get('map',0):.3f} "
                 f"antilag={parts_last.get('antilag',0):.3f} timing={parts_last.get('timing',0):.3f} phase={acc_phase:.3f}{ark_msg} ({time.monotonic()-t0:.1f}s)",
@@ -1528,6 +1553,98 @@ def main() -> None:
             "event_vs_steady_ratio": round((high_shock_kv / max(n_hi, 1)) / max(steady_kv / max(n_st, 1), 1e-6), 3),
         }
         print(f"[{args.model_name}] ARK ROUTING DIAGNOSTIC: {json.dumps(ark_diag)}", flush=True)
+    moe_diag = None
+    if args.edge_mixer == "fox_moe":
+        model.eval()
+        moes = [m for m in model.modules() if isinstance(m, SparseSwiGLUMoE)]
+        n_exp = moes[0].n_experts if moes else args.moe_experts
+        reg_names = ("high_freq_spike", "med_ramp_swing", "low_freq_steady", "drug_bolus_step", "vent_step", "ecg_autonomic_shift")
+        # Per-layer, per-regime expert probability sums (100% unbiased post-hoc measurement!)
+        layer_reg_sum = [{rn: torch.zeros(n_exp) for rn in reg_names} for _ in moes]
+        layer_reg_cnt = [{rn: 0 for rn in reg_names} for _ in moes]
+        layer_all_sum = [torch.zeros(n_exp) for _ in moes]
+        layer_all_cnt = [0 for _ in moes]
+        dl_diag = DataLoader(val_modes["inv_causal"], batch_size=max(16, args.batch_pairs * 2), shuffle=False, num_workers=0)
+        with torch.no_grad():
+            for b_d in dl_diag:
+                x44_d = b_d["x44"].to(device)
+                _ = model(
+                    x44_d, b_d["mod_vec6"].to(device), b_d["anchors8"].to(device),
+                    b_d["mode_cuff"].to(device), b_d["dt_cuff"].to(device), fut_ctrl=None,
+                )
+                P = int(getattr(model, "patch_len", 12))
+                L = x44_d.shape[-1]
+                pad_l = (P - (L % P)) % P
+                map_p = F.pad(x44_d[:, 0, :], (pad_l, 0), value=float("nan")) if pad_l > 0 else x44_d[:, 0, :]
+                map_p = map_p.view(x44_d.shape[0], -1, P)
+                m_fin = torch.isfinite(map_p)
+                m_z = torch.where(m_fin, map_p, torch.zeros_like(map_p))
+                m_hi = torch.where(m_fin, map_p, torch.full_like(map_p, -1e9)).amax(dim=-1)
+                m_lo = torch.where(m_fin, map_p, torch.full_like(map_p, 1e9)).amin(dim=-1)
+                m_rng = torch.where(m_fin.any(dim=-1), (m_hi - m_lo).clamp_min(0.0), torch.zeros_like(m_hi))
+                # High-frequency intra-patch jaggedness (mean |second diff| when finite)
+                d2_ok = m_fin[:, :, 2:] & m_fin[:, :, 1:-1] & m_fin[:, :, :-2]
+                d2 = torch.where(d2_ok, (m_z[:, :, 2:] - 2.0 * m_z[:, :, 1:-1] + m_z[:, :, :-2]).abs(), torch.zeros_like(m_z[:, :, 2:]))
+                hf_energy = d2.sum(dim=-1) / d2_ok.float().sum(dim=-1).clamp_min(1.0)
+                # Medium-timescale monotonic ramp / swing: end-to-start shift >= 6 mmHg or range >= 8 mmHg
+                med_ramp = m_rng >= 8.0
+                high_freq = (hf_energy >= 2.5) & d2_ok.any(dim=-1)
+                # Drug / anesthesia active step
+                dr = torch.nan_to_num(x44_d[:, [24, 26, 28, 29, 31, 32], :], nan=0.0).abs().sum(dim=1)
+                dr_p = (F.pad(dr, (pad_l, 0)) if pad_l > 0 else dr).view(x44_d.shape[0], -1, P)
+                drug_step = (dr_p.amax(dim=-1) - dr_p.amin(dim=-1)) > 0.05
+                # Ventilator active step
+                vr = torch.nan_to_num(x44_d[:, [36, 37, 38, 39], :], nan=0.0).abs().sum(dim=1)
+                vr_p = (F.pad(vr, (pad_l, 0)) if pad_l > 0 else vr).view(x44_d.shape[0], -1, P)
+                vent_step = (vr_p.amax(dim=-1) - vr_p.amin(dim=-1)) > 0.5
+                # ECG / autonomic shift (ST, QRS, RMSSD, PTT)
+                er = torch.nan_to_num(x44_d[:, [17, 21, 22, 23], :], nan=0.0)
+                er_p = (F.pad(er, (pad_l, 0)) if pad_l > 0 else er).view(x44_d.shape[0], 4, -1, P)
+                ecg_shift = ((er_p[:, 2].amax(dim=-1) - er_p[:, 2].amin(dim=-1)) >= 0.04) | ((er_p[:, 1].amax(dim=-1) - er_p[:, 1].amin(dim=-1)) >= 8.0)
+                low_steady = (m_rng < 3.0) & (~high_freq) & (~drug_step) & m_fin.any(dim=-1)
+                reg_masks = {
+                    "high_freq_spike": high_freq,
+                    "med_ramp_swing": med_ramp,
+                    "low_freq_steady": low_steady,
+                    "drug_bolus_step": drug_step,
+                    "vent_step": vent_step,
+                    "ecg_autonomic_shift": ecg_shift,
+                }
+                for li, m in enumerate(moes):
+                    if m.last_router_probs is None:
+                        continue
+                    pr = m.last_router_probs.detach().cpu()  # [B, N, E]
+                    layer_all_sum[li] += pr.sum(dim=(0, 1))
+                    layer_all_cnt[li] += int(pr.shape[0] * pr.shape[1])
+                    for rn, mk in reg_masks.items():
+                        mk_c = mk.detach().cpu()
+                        if bool(mk_c.any()):
+                            layer_reg_sum[li][rn] += pr[mk_c].sum(dim=0)
+                            layer_reg_cnt[li][rn] += int(mk_c.sum().item())
+        layers_out = []
+        for li in range(len(moes)):
+            base_p = (layer_all_sum[li] / max(layer_all_cnt[li], 1)).clamp_min(1e-6)
+            reg_lifts = {}
+            max_lift = 1.0
+            top_pair = ""
+            for rn in reg_names:
+                if layer_reg_cnt[li][rn] < 20:
+                    continue
+                rp = layer_reg_sum[li][rn] / float(layer_reg_cnt[li][rn])
+                lift = (rp / base_p).tolist()
+                reg_lifts[rn] = [round(v, 3) for v in lift]
+                best_e = int(max(range(n_exp), key=lambda e: lift[e]))
+                if lift[best_e] > max_lift:
+                    max_lift = lift[best_e]
+                    top_pair = f"E{best_e}->{rn} ({lift[best_e]:.2f}x)"
+            layers_out.append({
+                "layer": li,
+                "base_usage": [round(v, 4) for v in base_p.tolist()],
+                "regime_lifts": reg_lifts,
+                "strongest_specialist": top_pair,
+            })
+        moe_diag = {"n_experts": n_exp, "top_k": args.moe_top_k, "layers": layers_out}
+        print(f"[{args.model_name}] UNBIASED MoE SPECIALIZATION DIAGNOSTIC: {json.dumps(moe_diag)}", flush=True)
     blind = {}
     for ctl in ("noise", "zero", "mismatch", "shuffled", "prior_only"):
         cr = eval_ham_v3_mode(model, val_modes["inv_causal"], device, batch_size=max(16, args.batch_pairs * 2), corrupt=ctl, cadence_s=args.cadence_s)
@@ -1546,6 +1663,7 @@ def main() -> None:
         "pharmacodynamic_counterfactuals": best_cf_dict,
         "blind_controls_inv_crps": blind,
         "ark_routing_diag": ark_diag,
+        "moe_specialization_diag": moe_diag,
         "history": history,
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
