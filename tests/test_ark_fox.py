@@ -15,6 +15,7 @@ from swinus_rhythms.models.swinus_ark_fox import (
     ArkRoutedAttentionBlock,
     ArkRouterLossController,
     FoXMoETransformerBlock,
+    FoXPlusEncoder,
     FoXTransformerBlock,
     compute_moe_aux_loss,
 )
@@ -117,16 +118,55 @@ def test_ark_autograd_edge_cases_and_router_isolation() -> None:
     print(f"[PASS] Ark NaN-free autograd (all_linear/all_kv/mixed) + strict router-backbone isolation ({stats})")
 
 
+def test_fox_plus_attnres_loop_shortconv_causality_and_budget() -> None:
+    torch.manual_seed(13)
+    enc = FoXPlusEncoder(d_model=64, depth=5, n_heads=4, drop=0.0, n_loops=2, short_conv_k=3).eval()
+    # Non-zero conv & AttnRes query weights so causality exercises short conv + AttnRes + 2x loop!
+    with torch.no_grad():
+        for lyr in enc.layers:
+            if lyr.qkv_conv is not None:
+                lyr.qkv_conv.weight.normal_(0.0, 0.2)
+        for ar in list(enc.attn_res) + list(enc.ffn_res) + [enc.final_res]:
+            ar.query.normal_(0.0, 0.3)
+
+    x1 = torch.randn(2, 16, 64)
+    x2 = x1.clone()
+    x2[:, 8:, :] = torch.randn(2, 8, 64) * 5.0
+    with torch.no_grad():
+        y1 = enc(x1)
+        y2 = enc(x2)
+    diff_past = (y1[:, :8, :] - y2[:, :8, :]).abs().max().item()
+    assert diff_past < 1e-6, f"FoX+ leaked future tokens into past: max_diff={diff_past}"
+    assert len(enc.exec_schedule) == 8, f"Expected 8 effective layers (1+3*2+1), got {enc.exec_schedule}"
+    # Verify middle layer is pure-NoPE (forget_proj is None)
+    assert enc.layers[2].forget_proj is None, "Expected middle layer to be pure-NoPE global retrieval!"
+
+    # Verify virtually zero weight overhead vs standard 5-layer FoX stack
+    p_plus = sum(p.numel() for p in enc.parameters())
+    p_base = sum(p.numel() for p in torch.nn.ModuleList([FoXTransformerBlock(64, 4, drop=0.0) for _ in range(5)]).parameters())
+    overhead = (p_plus - p_base) / float(p_base)
+    assert overhead < 0.05, f"FoX+ looped param overhead too high: {overhead:.3%}"
+
+    enc.train()
+    xg = torch.randn(2, 16, 64, requires_grad=True)
+    loss = (enc(xg) ** 2).mean()
+    loss.backward()
+    assert torch.isfinite(xg.grad).all()
+    for nm, p in enc.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad in FoX+.{nm}"
+    print(f"[PASS] FoX+ (AttnRes + 2x Loop + k=3 ShortConv + NoPE): past_diff={diff_past:.2e}, eff_depth=8, param_overhead={overhead:+.2%}")
+
+
 def test_ham_v3_edge_fox_and_ark_end_to_end() -> None:
     torch.manual_seed(42)
     B, L, H = 4, 72, 24  # 2 rolling-origin pairs!
-    for mixer in ("fox", "ark", "fox_moe"):
+    for mixer in ("fox", "fox_plus", "fox_plus_loop", "ark", "ark_mha", "fox_moe"):
         model = SwinusHAMv3Edge(
-            ctx_len=L, hor_len=H, patch_len=12, d_model=64, depth=2, n_heads=4,
+            ctx_len=L, hor_len=H, patch_len=12, d_model=64, depth=3, n_heads=4,
             recent_len=32, drop=0.0, edge_mixer=mixer, ark_kv_frac=0.20,
             moe_experts=4, moe_top_k=2,
         ).train()
-        ark_ctrl = ArkRouterLossController(target_kv_frac=0.20) if mixer == "ark" else None
+        ark_ctrl = ArkRouterLossController(target_kv_frac=0.20) if mixer in ("ark", "ark_mha") else None
 
         x44 = torch.randn(B, 44, L) * 3.0 + 75.0
         x44[:, 24:40, :] = torch.rand(B, 16, L) * 2.0
@@ -174,6 +214,7 @@ def test_ham_v3_edge_fox_and_ark_end_to_end() -> None:
 
 if __name__ == "__main__":
     test_fox_causality_and_grads()
+    test_fox_plus_attnres_loop_shortconv_causality_and_budget()
     test_ark_streaming_step_parity_and_causality()
     test_ark_autograd_edge_cases_and_router_isolation()
     test_ham_v3_edge_fox_and_ark_end_to_end()

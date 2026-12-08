@@ -45,6 +45,7 @@ from swinus_rhythms.models.swinus_ark_fox import (
     ArkRoutedAttentionBlock,
     ArkRouterLossController,
     FoXMoETransformerBlock,
+    FoXPlusEncoder,
     FoXTransformerBlock,
     SparseSwiGLUMoE,
     compute_moe_aux_loss,
@@ -441,7 +442,7 @@ class SwinusHAMv3Edge(nn.Module):
         n_heads: int = 8,
         recent_len: int = 128,
         drop: float = 0.06,
-        edge_mixer: str = "standard",  # standard | fox | ark | fox_moe
+        edge_mixer: str = "standard",  # standard | fox | fox_plus | fox_plus_loop | ark | ark_mha | fox_moe
         ark_kv_frac: float = 0.15,
         moe_experts: int = 8,
         moe_top_k: int = 2,
@@ -464,6 +465,10 @@ class SwinusHAMv3Edge(nn.Module):
         self.pos_emb = nn.Parameter(torch.randn(1, n_patches, d_model) * 0.02)
         if self.edge_mixer == "fox":
             self.blocks = nn.ModuleList([FoXTransformerBlock(d_model, n_heads, drop=drop) for _ in range(depth)])
+        elif self.edge_mixer == "fox_plus":
+            self.blocks = nn.ModuleList([FoXPlusEncoder(d_model, depth=depth, n_heads=n_heads, drop=drop, n_loops=1)])
+        elif self.edge_mixer == "fox_plus_loop":
+            self.blocks = nn.ModuleList([FoXPlusEncoder(d_model, depth=depth, n_heads=n_heads, drop=drop, n_loops=2)])
         elif self.edge_mixer == "fox_moe":
             self.blocks = nn.ModuleList([
                 FoXMoETransformerBlock(d_model, n_heads, n_experts=moe_experts, top_k=moe_top_k, drop=drop)
@@ -472,6 +477,11 @@ class SwinusHAMv3Edge(nn.Module):
         elif self.edge_mixer == "ark":
             self.blocks = nn.ModuleList([
                 ArkRoutedAttentionBlock(d_model, n_heads, n_kv_heads=max(1, n_heads // 2), target_kv_frac=ark_kv_frac, drop=drop)
+                for _ in range(depth)
+            ])
+        elif self.edge_mixer == "ark_mha":
+            self.blocks = nn.ModuleList([
+                ArkRoutedAttentionBlock(d_model, n_heads, n_kv_heads=n_heads, target_kv_frac=ark_kv_frac, drop=drop)
                 for _ in range(depth)
             ])
         else:
@@ -1291,7 +1301,7 @@ def main() -> None:
     ap.add_argument("--depth", type=int, default=5)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--patch-len", type=int, default=12)
-    ap.add_argument("--edge-mixer", choices=("standard", "fox", "ark", "fox_moe"), default="standard")
+    ap.add_argument("--edge-mixer", choices=("standard", "fox", "fox_plus", "fox_plus_loop", "ark", "ark_mha", "fox_moe"), default="standard")
     ap.add_argument("--ark-kv-frac", type=float, default=0.15)
     ap.add_argument("--moe-experts", type=int, default=8)
     ap.add_argument("--moe-top-k", type=int, default=2)
@@ -1350,7 +1360,7 @@ def main() -> None:
         edge_mixer=args.edge_mixer, ark_kv_frac=args.ark_kv_frac,
         moe_experts=args.moe_experts, moe_top_k=args.moe_top_k,
     )
-    ark_ctrl = ArkRouterLossController(target_kv_frac=args.ark_kv_frac) if args.edge_mixer == "ark" else None
+    ark_ctrl = ArkRouterLossController(target_kv_frac=args.ark_kv_frac) if args.edge_mixer in ("ark", "ark_mha") else None
     if args.init_from_v2_ckpt is not None:
         ck_v2 = torch.load(args.init_from_v2_ckpt, map_location="cpu", weights_only=False)
         miss, unexp = model.load_state_dict(ck_v2["state_dict"], strict=False)
@@ -1520,7 +1530,7 @@ def main() -> None:
     best_ck = torch.load(args.out_dir / f"{args.model_name}_best.pt", map_location="cpu", weights_only=False)
     model.load_state_dict(best_ck["state_dict"], strict=False)
     ark_diag = None
-    if args.edge_mixer == "ark":
+    if args.edge_mixer in ("ark", "ark_mha"):
         model.eval()
         ark_blks = [m for m in model.modules() if isinstance(m, ArkRoutedAttentionBlock)]
         layer_kv_sum = [0.0 for _ in ark_blks]

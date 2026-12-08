@@ -107,6 +107,177 @@ class FoXTransformerBlock(nn.Module):
         return x
 
 
+class DepthAttnResidual(nn.Module):
+    """Depth-wise Attention Residual (`AttnRes`): dynamic softmax aggregation over all prior layer outputs.
+
+    Replaces uniform PreNorm addition (`h_l = h_{l-1} + f(h_{l-1})`) with content-dependent
+    softmax attention across depth (`h_l = sum_i softmax(w_l . RMSNorm(v_i)) * v_i`), letting
+    deep layers and the horizon decoder dynamically pull early high-frequency precursors OR
+    deep slow hemodynamic trends without PreNorm dilution. Strictly token-wise (100% causal).
+    """
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.key_norm = RMSNorm(d_model)
+        self.query = nn.Parameter(torch.zeros(d_model))
+
+    def forward(self, states: list[Tensor]) -> Tensor:
+        if len(states) == 1:
+            return states[0]
+        v = torch.stack(states, dim=0)  # [S, B, T, D]
+        k = self.key_norm(v)
+        logits = torch.einsum("d,sbtd->sbt", self.query.float(), k.float())  # [S, B, T]
+        alpha = torch.softmax(logits, dim=0).to(v.dtype)
+        return (alpha.unsqueeze(-1) * v).sum(dim=0)
+
+
+class FoXPlusTransformerBlock(nn.Module):
+    """`FoX+` block: Causal depthwise Short-Conv (`k=3`) on QKV + `QK-RMSNorm` + optional `FoX`
+    forget gate (or pure `NoPE` global retrieval) + sigmoid attention output gate + `SwiGLU`.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        drop: float = 0.06,
+        init_forget_bias: float = 2.5,
+        use_forget_gate: bool = True,
+        short_conv_k: int = 3,
+    ):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.use_forget_gate = bool(use_forget_gate)
+        self.short_conv_k = int(short_conv_k)
+
+        self.ln1 = RMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        if self.short_conv_k > 1:
+            # Strictly causal depthwise short convolution on Q, K, V (zero-init residual delta!)
+            self.qkv_conv = nn.Conv1d(3 * d_model, 3 * d_model, kernel_size=self.short_conv_k, groups=3 * d_model)
+            nn.init.zeros_(self.qkv_conv.weight)
+            nn.init.zeros_(self.qkv_conv.bias)
+        else:
+            self.qkv_conv = None
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        if self.use_forget_gate:
+            self.forget_proj = nn.Linear(d_model, n_heads)
+            nn.init.zeros_(self.forget_proj.weight)
+            nn.init.constant_(self.forget_proj.bias, float(init_forget_bias))
+        else:
+            self.forget_proj = None
+        self.o_gate = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.o_gate.weight)
+        nn.init.constant_(self.o_gate.bias, 1.5)  # sigmoid(1.5) ~ 0.82 at init; learns smooth sink suppression!
+        self.o_norm = RMSNorm(self.head_dim)
+        self.proj = nn.Linear(d_model, d_model)
+        self.drop = nn.Dropout(drop)
+
+        self.ln2 = RMSNorm(d_model)
+        self.ffn = SwiGLUFFN(d_model, hidden_mult=2.5, drop=drop)
+
+    def attn_sublayer(self, x: Tensor) -> Tensor:
+        B, T, D = x.shape
+        nh, hd = self.n_heads, self.head_dim
+        h = self.ln1(x)
+        qkv = self.qkv(h)
+        if self.qkv_conv is not None:
+            qkv_t = qkv.transpose(1, 2)  # [B, 3D, T]
+            qkv = qkv + self.qkv_conv(F.pad(qkv_t, (self.short_conv_k - 1, 0))).transpose(1, 2)
+        q, k, v = qkv.view(B, T, 3, nh, hd).unbind(dim=2)
+        q = self.q_norm(q).transpose(1, 2)
+        k = self.k_norm(k).transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        att = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (1.0 / math.sqrt(float(hd)))
+        if self.forget_proj is not None:
+            log_f = F.logsigmoid(self.forget_proj(h).float()).transpose(1, 2)
+            L_cum = torch.cumsum(log_f, dim=-1)
+            att = att + (L_cum.unsqueeze(-1) - L_cum.unsqueeze(-2))
+        causal = torch.tril(torch.ones(T, T, device=x.device, dtype=torch.bool))
+        att = att.masked_fill(~causal[None, None, :, :], -1e9)
+        w = torch.softmax(att, dim=-1).to(v.dtype)
+        out = torch.matmul(w, v)
+        out = self.o_norm(out.transpose(1, 2)).reshape(B, T, D)
+        out = out * torch.sigmoid(self.o_gate(h))
+        return self.drop(self.proj(out))
+
+    def ffn_sublayer(self, x: Tensor) -> Tensor:
+        return self.ffn(self.ln2(x))
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = x + self.attn_sublayer(x)
+        x = x + self.ffn_sublayer(x)
+        return x
+
+
+class FoXPlusEncoder(nn.Module):
+    """Full `FoX+` Encoder combining top frontier macro-architecture wins for compact physiological WASM models:
+      1. Embedding RMSNorm (`emb_norm`)
+      2. Causal depthwise Short-Conv (`k=3`) on QKV inside every block
+      3. Interleaved pure-`NoPE` global retrieval block (no forget-gate decay) for long-range episode matching
+      4. Attention output sigmoid gate + per-head `QK-RMSNorm`
+      5. Depth-wise Attention Residuals (`DepthAttnResidual`) across ALL sublayers + final readout
+      6. Optional Shared-Weight Loop (`n_loops >= 2`) reusing middle blocks for deeper reasoning at +0 MB weight cost!
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        depth: int = 5,
+        n_heads: int = 8,
+        drop: float = 0.06,
+        n_loops: int = 1,
+        short_conv_k: int = 3,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.depth = int(depth)
+        self.n_loops = max(1, int(n_loops))
+        self.emb_norm = RMSNorm(d_model)
+
+        # Interleave a pure-NoPE global retrieval layer in the middle of the stack
+        nope_idx = depth // 2 if depth >= 3 else -1
+        self.layers = nn.ModuleList([
+            FoXPlusTransformerBlock(
+                d_model=d_model,
+                n_heads=n_heads,
+                drop=drop,
+                use_forget_gate=(i != nope_idx),
+                short_conv_k=short_conv_k,
+            )
+            for i in range(depth)
+        ])
+
+        # Build execution schedule: stem (0), looped core (1..depth-2 repeated n_loops times), exit (depth-1)
+        if self.n_loops > 1 and depth >= 3:
+            sched = [0] + list(range(1, depth - 1)) * self.n_loops + [depth - 1]
+        else:
+            sched = list(range(depth)) * self.n_loops
+        self.exec_schedule = tuple(sched)
+
+        # One tiny DepthAttnResidual per executed sublayer with >=2 prior states, plus final readout!
+        n_steps = len(self.exec_schedule)
+        self.attn_res = nn.ModuleList([DepthAttnResidual(d_model) for _ in range(max(0, n_steps - 1))])
+        self.ffn_res = nn.ModuleList([DepthAttnResidual(d_model) for _ in range(n_steps)])
+        self.final_res = DepthAttnResidual(d_model)
+
+    def forward(self, x: Tensor) -> Tensor:
+        v0 = self.emb_norm(x)
+        states: list[Tensor] = [v0]
+        for step_i, layer_idx in enumerate(self.exec_schedule):
+            blk = self.layers[layer_idx]
+            h_attn = v0 if step_i == 0 else self.attn_res[step_i - 1](states)
+            states.append(blk.attn_sublayer(h_attn))
+            h_ffn = self.ffn_res[step_i](states)
+            states.append(blk.ffn_sublayer(h_ffn))
+        return self.final_res(states)
+
+
 class SparseSwiGLUMoE(nn.Module):
     """Unbiased Top-k Sparse SwiGLU Mixture-of-Experts with 1 shared dense expert.
 
