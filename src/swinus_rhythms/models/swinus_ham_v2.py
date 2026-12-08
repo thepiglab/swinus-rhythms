@@ -1424,8 +1424,14 @@ def eval_ham_v2_mode(
     pids = np.concatenate(pid_l, axis=0)
 
     res = evaluate_predictions_full(
-        q7, ym, mm, anc_map, pids,
-        hypo_probs=evp[:, :6], hypo_targets=evy[:, :6], hypo_mask=evm[:, :6],
+        np.where(mm > 0.5, ym, np.nan),
+        q7,
+        anc_map,
+        evy[:, :6],
+        evm[:, :6],
+        pids,
+        ym.shape[1],
+        hypo_probs_override=evp[:, :6],
     )
     # HR & ECG metrics
     res["hr_mae"] = round(float(np.abs(hr7[:, :, 3] - yhr)[mhr > 0.5].mean()), 4) if (mhr > 0.5).any() else float("nan")
@@ -1562,7 +1568,10 @@ def build_ham_v2_model(
             p.requires_grad_(False)
         blocks = model.backbone.encoder.block
         n_start = max(0, len(blocks) - train_last_layers)
-        dora_named = _inject_dora_attn(blocks, n_dora_end=n_start, r=dora_rank, alpha=dora_alpha, scope=dora_scope, dropout=dora_dropout)
+        dora_start = min(2, n_start)
+        dora_named = _inject_dora_attn(
+            blocks, list(range(dora_start, n_start)), r=dora_rank, alpha=dora_alpha, scope=dora_scope, dropout=dora_dropout
+        ) if dora_rank > 0 else []
         bb_named = []
         for idx_b in range(n_start, len(blocks)):
             for n, p in blocks[idx_b].named_parameters():
@@ -1804,7 +1813,7 @@ def main() -> None:
                 f"  [VAL {args.model_name}@{step}] COMP_BP={comp_bp:.4f} | "
                 f"INV_CAUSAL(crps={inv_c['crps']:.4f} mae={inv_c['mae']:.3f} cov90={inv_c['cov90']:.3f} "
                 f"r_antic={inv_c['r_antic_mid']:.3f}/{inv_c['r_antic_full']:.3f} dir8={inv_c['dir_acc_ge8_mid']:.3f} "
-                f"nadT={inv_c['nadir_t_mae_min']}m c65T={inv_c['cross65_q25_t_mae_min']}m) | "
+                f"nadT={inv_c['nadir_t_mae_min']}m c65T={inv_c['cross65_q25_t_mae_min']}m curv={inv_c.get('traj_curv_ratio', 0):.2f}x) | "
                 f"VITALS_ONLY(crps={inv_v['crps']:.4f} r_antic={inv_v['r_antic_mid']:.3f}/{inv_v['r_antic_full']:.3f}) | "
                 f"CUFF(crps={cuff['crps']:.4f}) | NO_ECG(crps={noecg['crps']:.4f})",
                 flush=True,
