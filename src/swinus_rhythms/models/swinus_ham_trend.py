@@ -1476,7 +1476,9 @@ def build_ham_trend_model(
         blocks = model.backbone.encoder.block
         n_tot = len(blocks)
         n_dora_end = max(0, n_tot - train_last_layers)
-        dora_named = _inject_dora_attn(blocks, list(range(n_dora_end)), r=dora_rank, alpha=dora_alpha, scope=dora_scope, dropout=dora_dropout) if dora_rank > 0 else []
+        # Skip blocks 0..1 where raw NaN-masked covariate patches enter T5 attention (prevents bf16 DoRA NaN grads)
+        dora_start = min(2, n_dora_end)
+        dora_named = _inject_dora_attn(blocks, list(range(dora_start, n_dora_end)), r=dora_rank, alpha=dora_alpha, scope=dora_scope, dropout=dora_dropout) if dora_rank > 0 else []
         bb_named: list[tuple[str, nn.Parameter]] = []
         for idx_b in range(n_dora_end, n_tot):
             for n, p in blocks[idx_b].named_parameters():
