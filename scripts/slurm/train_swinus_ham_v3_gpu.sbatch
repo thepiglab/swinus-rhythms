@@ -40,6 +40,8 @@ fi
   --depth "${SWINUS_DEPTH:-5}" \
   --n-heads "${SWINUS_N_HEADS:-8}" \
   --patch-len "${SWINUS_PATCH_LEN:-12}" \
+  --edge-mixer "${SWINUS_EDGE_MIXER:-standard}" \
+  --ark-kv-frac "${SWINUS_ARK_KV_FRAC:-0.15}" \
   --drop "${SWINUS_DROP:-0.08}" \
   --train-last-layers "${SWINUS_TRAIN_LAST:-6}" \
   --dora-rank "${SWINUS_DORA_R:-16}" \

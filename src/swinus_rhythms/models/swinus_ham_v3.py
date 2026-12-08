@@ -41,6 +41,11 @@ from torch import Tensor
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from swinus_rhythms.metrics import auroc_auprc
+from swinus_rhythms.models.swinus_ark_fox import (
+    ArkRoutedAttentionBlock,
+    ArkRouterLossController,
+    FoXTransformerBlock,
+)
 from swinus_rhythms.models.swinus_baselines_zs import evaluate_predictions_full
 from swinus_rhythms.models.swinus_edge import EdgeTransformerBlock
 from swinus_rhythms.models.swinus_forecaster import Q21_EXACT, Q7_IN_Q21, _inject_dora_attn, _use_ema_weights
@@ -428,12 +433,15 @@ class SwinusHAMv3Edge(nn.Module):
         n_heads: int = 8,
         recent_len: int = 128,
         drop: float = 0.06,
+        edge_mixer: str = "standard",  # standard | fox | ark
+        ark_kv_frac: float = 0.15,
     ):
         super().__init__()
         self.ctx_len = ctx_len
         self.hor_len = hor_len
         self.patch_len = patch_len
         self.recent_len = min(recent_len, ctx_len)
+        self.edge_mixer = str(edge_mixer)
 
         self.patch_in = nn.Sequential(
             nn.Linear(2 * N_V2_IN_CH * patch_len + 8, d_model),
@@ -443,7 +451,15 @@ class SwinusHAMv3Edge(nn.Module):
         )
         n_patches = math.ceil(ctx_len / patch_len)
         self.pos_emb = nn.Parameter(torch.randn(1, n_patches, d_model) * 0.02)
-        self.blocks = nn.ModuleList([EdgeTransformerBlock(d_model, n_heads, drop=drop) for _ in range(depth)])
+        if self.edge_mixer == "fox":
+            self.blocks = nn.ModuleList([FoXTransformerBlock(d_model, n_heads, drop=drop) for _ in range(depth)])
+        elif self.edge_mixer == "ark":
+            self.blocks = nn.ModuleList([
+                ArkRoutedAttentionBlock(d_model, n_heads, n_kv_heads=max(1, n_heads // 2), target_kv_frac=ark_kv_frac, drop=drop)
+                for _ in range(depth)
+            ])
+        else:
+            self.blocks = nn.ModuleList([EdgeTransformerBlock(d_model, n_heads, drop=drop) for _ in range(depth)])
         self.norm = nn.LayerNorm(d_model)
         self.boundary_net = HAMv2BoundaryNet(n_ch=N_V2_IN_CH, recent_len=self.recent_len, d_model=d_model)
         self.glob_fuse = nn.Sequential(
@@ -1110,6 +1126,8 @@ def build_ham_v3_model(
     dora_scope: str,
     dora_dropout: float,
     device: torch.device,
+    edge_mixer: str = "standard",
+    ark_kv_frac: float = 0.15,
 ) -> tuple[nn.Module, list[dict[str, Any]]]:
     if arch == "ham_v3_timestral":
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1179,6 +1197,7 @@ def build_ham_v3_model(
         model = SwinusHAMv3Edge(
             ctx_len=ctx_len, hor_len=hor_len, patch_len=patch_len,
             d_model=d_model, depth=depth, n_heads=n_heads, drop=drop,
+            edge_mixer=edge_mixer, ark_kv_frac=ark_kv_frac,
         ).to(device)
         return model, [{"named_params": list(model.named_parameters()), "group_tag": "head"}]
 
@@ -1204,6 +1223,8 @@ def load_ham_v3_checkpoint(ckpt_path: Path, device: torch.device) -> nn.Module:
         dora_scope=str(cfg.get("dora_scope", "attn")),
         dora_dropout=0.0,
         device=device,
+        edge_mixer=str(cfg.get("edge_mixer", "standard")),
+        ark_kv_frac=float(cfg.get("ark_kv_frac", 0.15)),
     )
     mod.load_state_dict(ck["state_dict"], strict=False)
     for p in mod.parameters():
@@ -1233,6 +1254,8 @@ def main() -> None:
     ap.add_argument("--depth", type=int, default=5)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--patch-len", type=int, default=12)
+    ap.add_argument("--edge-mixer", choices=("standard", "fox", "ark"), default="standard")
+    ap.add_argument("--ark-kv-frac", type=float, default=0.15)
     ap.add_argument("--drop", type=float, default=0.08)
     ap.add_argument("--train-last-layers", type=int, default=6)
     ap.add_argument("--dora-rank", type=int, default=16)
@@ -1284,7 +1307,9 @@ def main() -> None:
         d_model=args.d_model, depth=args.depth, n_heads=args.n_heads, patch_len=args.patch_len,
         drop=args.drop, train_last_layers=args.train_last_layers, dora_rank=args.dora_rank,
         dora_alpha=args.dora_alpha, dora_scope=args.dora_scope, dora_dropout=args.dora_dropout, device=device,
+        edge_mixer=args.edge_mixer, ark_kv_frac=args.ark_kv_frac,
     )
+    ark_ctrl = ArkRouterLossController(target_kv_frac=args.ark_kv_frac) if args.edge_mixer == "ark" else None
     if args.init_from_v2_ckpt is not None:
         ck_v2 = torch.load(args.init_from_v2_ckpt, map_location="cpu", weights_only=False)
         miss, unexp = model.load_state_dict(ck_v2["state_dict"], strict=False)
@@ -1359,6 +1384,10 @@ def main() -> None:
                 )
                 l_phase = _ham_v3_rolling_phase_loss(out, b)
                 loss = loss_v2 + float(args.phase_w) * l_phase
+                if ark_ctrl is not None:
+                    l_ark, ark_stats = ark_ctrl.compute(model, update_lambda=True)
+                    loss = loss + l_ark
+                    parts_last.update(ark_stats)
             if not torch.isfinite(loss):
                 ok_step = False
                 break
@@ -1390,9 +1419,12 @@ def main() -> None:
                     ema_shadow[n].mul_(args.ema_decay).add_(p.detach().float(), alpha=1.0 - args.ema_decay)
 
         if step == 1 or step % 200 == 0 or step == args.steps:
+            ark_msg = ""
+            if ark_ctrl is not None and "ark_kv_frac" in parts_last:
+                ark_msg = f" ark_kv={parts_last['ark_kv_frac']:.3f} ark_kl={parts_last['ark_kl']:.3f} lam={parts_last['ark_lam']:.2f}"
             print(
                 f"  [{args.model_name}] step={step}/{args.steps} loss={acc_loss:.4f} map={parts_last.get('map',0):.3f} "
-                f"antilag={parts_last.get('antilag',0):.3f} timing={parts_last.get('timing',0):.3f} phase={acc_phase:.3f} ({time.monotonic()-t0:.1f}s)",
+                f"antilag={parts_last.get('antilag',0):.3f} timing={parts_last.get('timing',0):.3f} phase={acc_phase:.3f}{ark_msg} ({time.monotonic()-t0:.1f}s)",
                 flush=True,
             )
 
@@ -1440,6 +1472,62 @@ def main() -> None:
 
     best_ck = torch.load(args.out_dir / f"{args.model_name}_best.pt", map_location="cpu", weights_only=False)
     model.load_state_dict(best_ck["state_dict"], strict=False)
+    ark_diag = None
+    if args.edge_mixer == "ark":
+        model.eval()
+        ark_blks = [m for m in model.modules() if isinstance(m, ArkRoutedAttentionBlock)]
+        layer_kv_sum = [0.0 for _ in ark_blks]
+        n_batches = 0
+        high_shock_kv = 0.0
+        steady_kv = 0.0
+        n_hi, n_st = 0, 0
+        dl_diag = DataLoader(val_modes["inv_causal"], batch_size=max(16, args.batch_pairs * 2), shuffle=False, num_workers=0)
+        with torch.no_grad():
+            for b_d in dl_diag:
+                x44_d = b_d["x44"].to(device)
+                _ = model(
+                    x44_d, b_d["mod_vec6"].to(device), b_d["anchors8"].to(device),
+                    b_d["mode_cuff"].to(device), b_d["dt_cuff"].to(device), fut_ctrl=None,
+                )
+                n_batches += 1
+                # Compute patch-level MAP absolute delta + drug change activity to test clinical salience!
+                P = int(getattr(model, "patch_len", 12))
+                L = x44_d.shape[-1]
+                pad_l = (P - (L % P)) % P
+                map_p = F.pad(x44_d[:, 0, :], (pad_l, 0), value=float("nan")) if pad_l > 0 else x44_d[:, 0, :]
+                map_p = map_p.view(x44_d.shape[0], -1, P)
+                map_fin = torch.isfinite(map_p)
+                map_hi = torch.where(map_fin, map_p, torch.full_like(map_p, -1e9)).amax(dim=-1)
+                map_lo = torch.where(map_fin, map_p, torch.full_like(map_p, 1e9)).amin(dim=-1)
+                patch_shock = torch.where(map_fin.any(dim=-1), (map_hi - map_lo).clamp_min(0.0), torch.zeros_like(map_hi))
+                drug_raw = torch.nan_to_num(x44_d[:, [24, 26, 28, 31], :], nan=0.0).abs().sum(dim=1)
+                drug_p = F.pad(drug_raw, (pad_l, 0)) if pad_l > 0 else drug_raw
+                drug_p = drug_p.view(x44_d.shape[0], -1, P)
+                drug_step = (drug_p.amax(dim=-1) - drug_p.amin(dim=-1)) > 0.05
+                is_event = (patch_shock >= 8.0) | drug_step  # [B, N]
+                mean_r_all = []
+                for li, blk in enumerate(ark_blks):
+                    if blk.last_router_probs is not None:
+                        r_h = (blk.last_router_probs > blk.tau).float()  # [B, nkv, N]
+                        layer_kv_sum[li] += float(r_h.mean().item())
+                        mean_r_all.append(r_h.mean(dim=1))
+                if mean_r_all:
+                    r_patch = torch.stack(mean_r_all, dim=0).mean(dim=0)  # [B, N]
+                    if bool(is_event.any()):
+                        high_shock_kv += float(r_patch[is_event].sum().item())
+                        n_hi += int(is_event.sum().item())
+                    if bool((~is_event).any()):
+                        steady_kv += float(r_patch[~is_event].sum().item())
+                        n_st += int((~is_event).sum().item())
+        ark_diag = {
+            "target_kv_frac": round(float(args.ark_kv_frac), 4),
+            "layer_kv_frac": [round(s / max(n_batches, 1), 4) for s in layer_kv_sum],
+            "mean_kv_frac": round(sum(layer_kv_sum) / max(len(layer_kv_sum) * max(n_batches, 1), 1), 4),
+            "event_patch_kv_frac": round(high_shock_kv / max(n_hi, 1), 4),
+            "steady_patch_kv_frac": round(steady_kv / max(n_st, 1), 4),
+            "event_vs_steady_ratio": round((high_shock_kv / max(n_hi, 1)) / max(steady_kv / max(n_st, 1), 1e-6), 3),
+        }
+        print(f"[{args.model_name}] ARK ROUTING DIAGNOSTIC: {json.dumps(ark_diag)}", flush=True)
     blind = {}
     for ctl in ("noise", "zero", "mismatch", "shuffled", "prior_only"):
         cr = eval_ham_v3_mode(model, val_modes["inv_causal"], device, batch_size=max(16, args.batch_pairs * 2), corrupt=ctl, cadence_s=args.cadence_s)
@@ -1457,6 +1545,7 @@ def main() -> None:
         "best_val": best_val_dict,
         "pharmacodynamic_counterfactuals": best_cf_dict,
         "blind_controls_inv_crps": blind,
+        "ark_routing_diag": ark_diag,
         "history": history,
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
