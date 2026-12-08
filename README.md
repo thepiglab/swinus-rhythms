@@ -44,17 +44,18 @@
 
 Selected single-model validation checkpoints from `runs_metrics/` (composite hemodynamic score `COMP` combining invasive & cuff-anchored CRPS/MAE/hypotension AUROC; lower is better):
 
-| Cadence / Task | Model (Single Model, No Ensembles) | Val `COMP` | Invasive `MAP` CRPS / MAE | Deployment Footprint |
+| Cadence / Task | Model (Single Model, No Ensembles) | Val `COMP` | Invasive `MAP` CRPS / MAE + Multimodal Targets | Deployment Footprint |
 |---|---|---:|---:|---|
-| `10s` (`4h -> +30m`) | `swinus-chronos3-1.5b-lc4h-10s` | `4.4265` | `4.2279` / `6.92 mmHg` | Server GPU |
-| `10s` (`4h -> +30m`) | `swinus-edge-14m-v3-10s` | `4.5131` | Distilled edge student | `11.3 MB` INT8 (`3.3 ms` CPU) |
-| `1m` (`24h -> +1h`) | `swinus-chronos3-1.5b-lc24h-1m-v2` | `3.7693` | `3.6785` / `5.98 mmHg` | Server GPU (`Onset65 0.863`) |
-| `1m` (`24h -> +1h`) | `swinus-edge-14m-v3-1m` | `3.8126` | Distilled edge student | `9.8 MB` INT8 (`2.2 ms` CPU) |
-| `4h` (`24h -> +4h`) | `swinus-ham-trend-209m-4h` | `4.4991` | `INV`: `crps=4.415 / 7.24 mmHg` (beats `NO_ECG 4.441`), `HR=4.75`, `ST=0.029 mV`, `PTT=20.5 ms` | Apache-2.0 24-ch HAM (`211M`) |
-| `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend (BP-only baseline) | Server GPU |
-| `4h` (`24h -> +4h`) | `swinus-timestral-209m-lc24h-4h-v2` | `4.5491` | Apache-2.0 backbone | Server GPU |
-| `4h` (`24h -> +4h`) | `swinus-edge-14m-v3-4h` | `4.6031` | Distilled edge student | Edge / Browser WASM |
-| `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-14m-edge-v3` | `4.1157` | `ICU_ALL`: `abpMAE=7.89`, `II_r2s=0.544`, `ppg_r=0.682`; `12L`: `r2s=0.424`, `1L->12L=0.352`, `2L->12L=0.370` (`Einth=0.0075 mV`) | `14.1 MB` INT8 (`11.3 ms` CPU) / `18.2 MB` Rust-WASM `SWW3` |
+| `10s` (`4h -> +30m`) | **`swinus-ham-trend-1.5b-10s`** | **`4.2914`** | `INV`: `4.121 / 6.80 mmHg`, `HR=4.11`, `ST=0.021 mV`, `QRS=6.06 ms` (`CUFF+ECG 4.547`) | 24-ch HAM Server GPU (`1.5B` DoRA) |
+| `10s` (`4h -> +30m`) | `swinus-chronos3-1.5b-lc4h-10s` | `4.4265` | `4.2279` / `6.92 mmHg` (prior BP-only baseline) | Server GPU |
+| `10s` (`4h -> +30m`) | `swinus-edge-14m-v3-10s` | `4.5131` | Distilled BP-only edge student | `11.3 MB` INT8 (`3.3 ms` CPU) |
+| `1m` (`24h -> +1h`) | **`swinus-ham-trend-209m-1m-cos1k`** | **`3.5345`** | `INV`: `3.405 / 5.39 mmHg` (`cov90=0.908`), `HR=3.23`, `ST=0.024 mV`, `PTT=20.6 ms` | **Apache-2.0** 24-ch HAM (`211M`) |
+| `1m` (`24h -> +1h`) | **`swinus-ham-edge-14m-1m`** | **`3.6340`** | `INV`: `3.543 / 5.64 mmHg` (beats old `1.5B`!), `HR=3.34`, `ST=0.021 mV`, `QRS=5.58 ms` | **`10.4 MB` INT8 (`4.9 ms` CPU)** / Rust-WASM `SWH2` |
+| `1m` (`24h -> +1h`) | `swinus-chronos3-1.5b-lc24h-1m-v2` | `3.7693` | `3.6785` / `5.98 mmHg` (prior BP-only baseline) | Server GPU (`Onset65 0.863`) |
+| `4h` (`24h -> +4h`) | **`swinus-ham-trend-209m-4h-cos900`** | **`4.3817`** | `INV`: `4.290 / 6.99 mmHg` (`cov90=0.894`, beats `NO_ECG 4.312`), `HR=4.65`, `PTT=21.0 ms` | **Apache-2.0** 24-ch HAM (`211M`) |
+| `4h` (`24h -> +4h`) | `swinus-ham-trend-209m-4h` | `4.4991` | `INV`: `4.415 / 7.24 mmHg` (beats `NO_ECG 4.441`), `HR=4.75`, `ST=0.029 mV`, `PTT=20.5 ms` | Apache-2.0 24-ch HAM (`211M`) |
+| `4h` (`24h -> +4h`) | `swinus-chronos3-1.5b-lc24h-4h-v3` | `4.5197` | Long-horizon ICU trend (prior BP-only baseline) | Server GPU |
+| `125 Hz` (`12L ECG+PPG+ABP`) | **`swinus-ham-wav14l-14m-edge-v3`** | **`4.1157`** | `ICU_ALL`: `abpMAE=7.89`, `II_r2s=0.544`, `ppg_r=0.682`; `12L`: `r2s=0.424`, `1L->12L=0.352`, `2L->12L=0.370` (`Einth=0.0075 mV`) | **`14.1 MB` INT8 (`11.3 ms` CPU)** / **`18.2 MB` Rust-WASM `SWW3`** (`4.9e-5` parity) |
 | `125 Hz` (`12L ECG+PPG+ABP`) | `swinus-ham-wav14l-55m-v3` | `4.2033` | `ICU_ALL`: `abpMAE=7.90`, `II_r2s=0.544`; `12L`: `r2s=0.423`, `1L->12L=0.351` (`Einth=0.0069 mV`) | Teacher waveform model (`48.9M`) |
 | `125 Hz` (`ECG+PPG -> BP`) | `swinus-jepa-ptt-v3-55m` | — | `5.57 mmHg` cuffless MAP MAE (`+40.8%` skill) | Waveform encoder |
 
