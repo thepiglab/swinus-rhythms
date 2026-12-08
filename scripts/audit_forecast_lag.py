@@ -28,7 +28,19 @@ from swinus_rhythms.models.swinus_ham_trend import (
     SwinusHAMTrendDataset,
     load_ham_teacher_checkpoint,
 )
+from swinus_rhythms.models.swinus_ham_v2 import (
+    SwinusHAMv2Dataset,
+    load_ham_v2_checkpoint,
+)
 from swinus_rhythms.splits import EvaluationGate
+
+
+def _chord_max_dev(curves: np.ndarray) -> np.ndarray:
+    """Max deviation from straight line connecting endpoints [..., H] -> [...]."""
+    H = curves.shape[-1]
+    t = np.linspace(0.0, 1.0, H, dtype=np.float32)
+    chord = curves[..., :1] * (1.0 - t) + curves[..., -1:] * t
+    return np.nanmax(np.abs(curves - chord), axis=-1)
 
 
 def _pearson(a: np.ndarray, b: np.ndarray) -> float:
@@ -48,31 +60,50 @@ def audit_model_lag(
     max_records: int = 80,
     roll_step_min: int = 1,
     origin_ctx_len: int | None = None,
+    mode: str = "auto",
     device: torch.device = torch.device("cpu"),
 ) -> dict[str, Any]:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
+    is_v2 = (str(ck.get("schema", "")) == "unified_v4_causal") or str(ck.get("arch", "")).startswith("ham_v2_")
     ctx_len = int(cfg["ctx_len"])
     hor_len = int(cfg["hor_len"])
     octx = int(origin_ctx_len or cfg.get("origin_ctx_len") or ctx_len)
     cuff_int = int(cfg.get("cuff_interval_steps", 90))
-    model = load_ham_teacher_checkpoint(ckpt_path, device)
+    model = load_ham_v2_checkpoint(ckpt_path, device) if is_v2 else load_ham_teacher_checkpoint(ckpt_path, device)
 
     gate = EvaluationGate(test_locked=True)
     stride = max(1, int(round((roll_step_min * 60) / cadence_s)))
-    ds = SwinusHAMTrendDataset(
-        store_dir=store_dir,
-        split="val",
-        ctx_len=ctx_len,
-        origin_ctx_len=octx,
-        hor_len=hor_len,
-        stride=stride,
-        max_origins_per_rec=180,
-        mode="inv_full",
-        cuff_interval_steps=cuff_int,
-        gate=gate,
-        seed=2026,
-    )
+    if is_v2:
+        eff_mode = "inv_causal" if mode == "auto" else mode
+        ds = SwinusHAMv2Dataset(
+            store_dir=store_dir,
+            split="val",
+            ctx_len=ctx_len,
+            origin_ctx_len=octx,
+            hor_len=hor_len,
+            stride=stride,
+            max_origins_per_rec=180,
+            mode=eff_mode,
+            cuff_interval_steps=cuff_int,
+            gate=gate,
+            seed=2026,
+        )
+    else:
+        eff_mode = "inv_full" if mode == "auto" else mode
+        ds = SwinusHAMTrendDataset(
+            store_dir=store_dir,
+            split="val",
+            ctx_len=ctx_len,
+            origin_ctx_len=octx,
+            hor_len=hor_len,
+            stride=stride,
+            max_origins_per_rec=180,
+            mode=eff_mode,
+            cuff_interval_steps=cuff_int,
+            gate=gate,
+            seed=2026,
+        )
 
     # Group origin indices by record_idx, selecting up to max_records stays with long continuous MAP
     rec_to_idxs: dict[int, list[tuple[int, int]]] = {}
@@ -102,18 +133,27 @@ def audit_model_lag(
     last_map = np.full(N, np.nan, dtype=np.float32)
     rec_mean = np.full(N, np.nan, dtype=np.float32)
     p_hypo65 = np.full(N, np.nan, dtype=np.float32)
+    pred_step_h65 = np.full((N, hor_len), np.nan, dtype=np.float32) if is_v2 else None
+    pred_nadir_exp = np.full(N, np.nan, dtype=np.float32) if is_v2 else None
+    pred_traj_k8 = np.full((N, 8, hor_len), np.nan, dtype=np.float32) if is_v2 else None
 
     bs = 32
+    step_min = cadence_s / 60.0
+    t_grid_min = (np.arange(1, hor_len + 1, dtype=np.float32) * step_min)[None, :]
     with torch.no_grad():
         for i0 in range(0, N, bs):
             sub = [ds[eval_idxs[k]] for k in range(i0, min(N, i0 + bs))]
-            x24 = torch.stack([b["x24"] for b in sub]).to(device)
-            mv = torch.stack([b["mod_vec"] for b in sub]).to(device)
             a8 = torch.stack([b["anchors8"] for b in sub]).to(device)
             mc = torch.stack([b["mode_cuff"] for b in sub]).to(device)
             dt = torch.stack([b["dt_cuff"] for b in sub]).to(device)
+            if is_v2:
+                x_in = torch.stack([b["x44"] for b in sub]).to(device)
+                mv = torch.stack([b["mod_vec6"] for b in sub]).to(device)
+            else:
+                x_in = torch.stack([b["x24"] for b in sub]).to(device)
+                mv = torch.stack([b["mod_vec"] for b in sub]).to(device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                out = model(x24, mv, a8, mc, dt)
+                out = model(x_in, mv, a8, mc, dt)
             q21 = out["q21"].float().cpu().numpy()
             ev = torch.sigmoid(out["event_logits"].float()).cpu().numpy()
             k1 = i0 + len(sub)
@@ -121,12 +161,19 @@ def audit_model_lag(
             pred_q25[i0:k1] = q21[:, :, 5]
             pred_q10[i0:k1] = q21[:, :, 2]
             p_hypo65[i0:k1] = ev[:, 2]  # hypo65_full
+            if is_v2:
+                assert pred_step_h65 is not None and pred_nadir_exp is not None and pred_traj_k8 is not None
+                pred_step_h65[i0:k1] = torch.sigmoid(out["hypo65_step_logits"].float()).cpu().numpy()
+                np_probs = torch.softmax(out["nadir_logits"].float(), dim=-1).cpu().numpy()
+                pred_nadir_exp[i0:k1] = (np_probs * t_grid_min).sum(axis=-1)
+                if "traj_k8" in out:
+                    pred_traj_k8[i0:k1] = out["traj_k8"].float().cpu().numpy()
             for j, b in enumerate(sub):
                 m = b["y_6_mask"][:, 0].numpy() > 0.5
                 y = b["y_6"][:, 0].numpy()
                 true_map[i0 + j] = np.where(m, y, np.nan)
                 last_map[i0 + j] = float(b["anchors8"][0].item())
-                cm = b["x24"][0].numpy()
+                cm = b["x44" if is_v2 else "x24"][0].numpy()
                 fin = cm[np.isfinite(cm)]
                 win = min(len(fin), max(6, int(round(1800 / cadence_s))))
                 rec_mean[i0 + j] = float(np.mean(fin[-win:])) if win > 0 else last_map[i0 + j]
@@ -221,13 +268,15 @@ def audit_model_lag(
     # Exact Hypotension Event Timing ("to the T"): MAP_now >= 70 dropping < 65 mmHg
     nadir_t_err = []
     nadir_t_bias = []
+    nadir_head_t_err = []
+    nadir_head_t_bias = []
     nadir_v_err = []
     c65_q50_err = []
     c65_q25_err = []
     c65_q10_err = []
+    c65_step_err = []
     q50_rebound_contradiction = 0
     n_hypo_ep = 0
-    step_min = cadence_s / 60.0
     for i in range(N):
         if not np.isfinite(last_map[i]) or last_map[i] < 70.0:
             continue
@@ -248,6 +297,9 @@ def audit_model_lag(
         nadir_t_err.append(abs(t_pred_nadir - t_true_nadir))
         nadir_t_bias.append(t_pred_nadir - t_true_nadir)
         nadir_v_err.append(abs(v_pred_nadir - v_true_nadir))
+        if pred_nadir_exp is not None and np.isfinite(pred_nadir_exp[i]):
+            nadir_head_t_err.append(abs(float(pred_nadir_exp[i]) - t_true_nadir))
+            nadir_head_t_bias.append(float(pred_nadir_exp[i]) - t_true_nadir)
 
         if p_hypo65[i] >= 0.50 and float(pred_q50[i, -1]) > last_map[i] + 2.0:
             q50_rebound_contradiction += 1
@@ -256,9 +308,64 @@ def audit_model_lag(
             cr = np.flatnonzero(arr_q < 65.0)
             if len(cr) > 0:
                 store.append(abs(float(cr[0] + 1) * step_min - t_true_cross))
+        if pred_step_h65 is not None:
+            cr_s = np.flatnonzero(pred_step_h65[i] >= 0.35)
+            if len(cr_s) > 0:
+                c65_step_err.append(abs(float(cr_s[0] + 1) * step_min - t_true_cross))
+
+    # Trajectory Curvature & Coherent Scenarios ("Kills straight lines")
+    full_ok = np.isfinite(true_map).mean(axis=1) >= 0.90
+    curvature_summary: dict[str, Any] = {}
+    if full_ok.sum() >= 10:
+        true_sub = true_map[full_ok]
+        q50_sub = pred_q50[full_ok]
+        # Fill occasional interior NaNs linearly for true chord dev
+        true_dev = _chord_max_dev(true_sub)
+        q50_dev = _chord_max_dev(q50_sub)
+        true_med_dev = float(np.nanmedian(true_dev))
+        q50_med_dev = float(np.nanmedian(q50_dev))
+        curvature_summary = {
+            "n_full_windows": int(full_ok.sum()),
+            "true_median_chord_dev_mmhg": round(true_med_dev, 2),
+            "q50_median_chord_dev_mmhg": round(q50_med_dev, 2),
+            "q50_curvature_ratio": round(q50_med_dev / max(true_med_dev, 1e-3), 3),
+        }
+        if pred_traj_k8 is not None and np.isfinite(pred_traj_k8[full_ok]).all():
+            tk = pred_traj_k8[full_ok]  # [M, 8, H]
+            tk_dev = _chord_max_dev(tk)  # [M, 8]
+            tk_med_dev = float(np.nanmedian(tk_dev))
+            # Best-of-8 trajectory MAE vs true curve
+            diff_k = np.abs(tk - true_sub[:, None, :])
+            mae_k = np.nanmean(diff_k, axis=-1)  # [M, 8]
+            curvature_summary["traj_k8_median_chord_dev_mmhg"] = round(tk_med_dev, 2)
+            curvature_summary["traj_k8_curvature_ratio"] = round(tk_med_dev / max(true_med_dev, 1e-3), 3)
+            curvature_summary["traj_k8_best_of_8_mae_mmhg"] = round(float(np.nanmean(np.nanmin(mae_k, axis=1))), 3)
+            curvature_summary["q50_full_mae_mmhg"] = round(float(np.nanmean(np.abs(q50_sub - true_sub))), 3)
+
+    timing_out: dict[str, Any] = {
+        "n_episodes": n_hypo_ep,
+        "nadir_time_mae_min": round(float(np.mean(nadir_t_err)), 2) if nadir_t_err else None,
+        "nadir_time_bias_min": round(float(np.mean(nadir_t_bias)), 2) if nadir_t_bias else None,
+        "nadir_val_mae_mmhg": round(float(np.mean(nadir_v_err)), 2) if nadir_v_err else None,
+        "q50_cross65_hit_rate": round(len(c65_q50_err) / max(n_hypo_ep, 1), 4),
+        "q50_cross65_time_mae_min": round(float(np.mean(c65_q50_err)), 2) if c65_q50_err else None,
+        "q25_cross65_hit_rate": round(len(c65_q25_err) / max(n_hypo_ep, 1), 4),
+        "q25_cross65_time_mae_min": round(float(np.mean(c65_q25_err)), 2) if c65_q25_err else None,
+        "q10_cross65_hit_rate": round(len(c65_q10_err) / max(n_hypo_ep, 1), 4),
+        "q10_cross65_time_mae_min": round(float(np.mean(c65_q10_err)), 2) if c65_q10_err else None,
+        "alert_vs_upward_median_contradiction_rate": round(q50_rebound_contradiction / max(n_hypo_ep, 1), 4),
+    }
+    if nadir_head_t_err:
+        timing_out["nadir_head_time_mae_min"] = round(float(np.mean(nadir_head_t_err)), 2)
+        timing_out["nadir_head_time_bias_min"] = round(float(np.mean(nadir_head_t_bias)), 2)
+    if is_v2:
+        timing_out["step_hypo65_p35_hit_rate"] = round(len(c65_step_err) / max(n_hypo_ep, 1), 4)
+        timing_out["step_hypo65_p35_time_mae_min"] = round(float(np.mean(c65_step_err)), 2) if c65_step_err else None
 
     return {
         "model": ckpt_path.stem.replace("_best", ""),
+        "schema": "unified_v4_causal" if is_v2 else "unified_v3_ham",
+        "eval_mode": eff_mode,
         "cadence_s": cadence_s,
         "ctx_len": ctx_len,
         "origin_ctx_len": octx,
@@ -266,19 +373,8 @@ def audit_model_lag(
         "n_records_audited": len(chosen_recs),
         "n_rolling_origins": N,
         "horizons": horizon_metrics,
-        "new_onset_hypo65_timing": {
-            "n_episodes": n_hypo_ep,
-            "nadir_time_mae_min": round(float(np.mean(nadir_t_err)), 2) if nadir_t_err else None,
-            "nadir_time_bias_min": round(float(np.mean(nadir_t_bias)), 2) if nadir_t_bias else None,
-            "nadir_val_mae_mmhg": round(float(np.mean(nadir_v_err)), 2) if nadir_v_err else None,
-            "q50_cross65_hit_rate": round(len(c65_q50_err) / max(n_hypo_ep, 1), 4),
-            "q50_cross65_time_mae_min": round(float(np.mean(c65_q50_err)), 2) if c65_q50_err else None,
-            "q25_cross65_hit_rate": round(len(c65_q25_err) / max(n_hypo_ep, 1), 4),
-            "q25_cross65_time_mae_min": round(float(np.mean(c65_q25_err)), 2) if c65_q25_err else None,
-            "q10_cross65_hit_rate": round(len(c65_q10_err) / max(n_hypo_ep, 1), 4),
-            "q10_cross65_time_mae_min": round(float(np.mean(c65_q10_err)), 2) if c65_q10_err else None,
-            "alert_vs_upward_median_contradiction_rate": round(q50_rebound_contradiction / max(n_hypo_ep, 1), 4),
-        },
+        "new_onset_hypo65_timing": timing_out,
+        "trajectory_curvature": curvature_summary,
     }
 
 
@@ -290,6 +386,7 @@ def main() -> None:
     ap.add_argument("--roll-step-min", type=int, default=1)
     ap.add_argument("--max-records", type=int, default=80)
     ap.add_argument("--origin-ctx-len", type=int, default=0)
+    ap.add_argument("--mode", type=str, default="auto")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
@@ -301,6 +398,7 @@ def main() -> None:
         max_records=args.max_records,
         roll_step_min=args.roll_step_min,
         origin_ctx_len=(args.origin_ctx_len or None),
+        mode=args.mode,
         device=dev,
     )
     print(json.dumps(res, indent=2), flush=True)

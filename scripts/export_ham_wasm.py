@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from swinus_rhythms.models.swinus_ham_trend import N_HAM_CH, SwinusHAMEdgeModel
+from swinus_rhythms.models.swinus_ham_v2 import N_HAM44_CH, SwinusHAMv2Edge
 from swinus_rhythms.models.swinus_ham_wav import N_WAV_CH, SwinusHAMWav14LModel
 
 
@@ -110,6 +111,79 @@ def export_ham_trend_model(
     return info
 
 
+def export_ham_v2_model(
+    model: SwinusHAMv2Edge,
+    name: str,
+    out_bin: Path,
+    cuff_interval: int = 90,
+    ref_dir: Path | None = None,
+) -> dict[str, Any]:
+    skip = {"hor_dec.W_up", "hor_dec.L_cumsum_21", "hor_dec.L_cumsum_7", "lo5_buf", "hi5_buf"}
+    sd = model.cpu().eval().state_dict()
+    specs, deq = _quantize_state_fp16(sd, skip)
+    cfg = {
+        "name": name,
+        "ctx_len": int(model.ctx_len),
+        "hor_len": int(model.hor_len),
+        "patch_len": int(model.patch_len),
+        "d_model": int(model.blocks[0].ln1.normalized_shape[0]),
+        "depth": int(len(model.blocks)),
+        "n_heads": int(model.blocks[0].n_heads),
+        "recent_len": int(model.recent_len),
+        "n_queries": int(model.hor_dec.n_queries),
+        "cuff_interval": int(cuff_interval),
+    }
+    _write_bin(out_bin, b"SWH3", cfg, specs)
+
+    info: dict[str, Any] = {"bin_mb": round(out_bin.stat().st_size / 1e6, 2), "magic": "SWH3", "cfg": cfg}
+    if ref_dir is not None:
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        mq = SwinusHAMv2Edge(
+            ctx_len=cfg["ctx_len"], hor_len=cfg["hor_len"], patch_len=cfg["patch_len"],
+            d_model=cfg["d_model"], depth=cfg["depth"], n_heads=cfg["n_heads"],
+            recent_len=cfg["recent_len"], drop=0.0,
+        ).eval()
+        mq.load_state_dict(deq, strict=True)
+        rng = np.random.default_rng(2028)
+        L = cfg["ctx_len"]
+        x44 = (80.0 + rng.normal(0, 5.0, (N_HAM44_CH, L))).astype(np.float32)
+        x44[0, L // 2] = 195.0  # inject arterial flush spike to verify causal despiker parity!
+        x44[1] = 122.0 + rng.normal(0, 6.0, L).astype(np.float32)
+        x44[2] = 62.0 + rng.normal(0, 4.0, L).astype(np.float32)
+        x44[3] = 74.0 + rng.normal(0, 4.0, L).astype(np.float32)
+        x44[22] = rng.normal(0.02, 0.06, L).astype(np.float32)
+        x44[24:44] = np.nan
+        # Exercise active anesthesia / vasopressor / ventilator / perfusion-index causal tracks!
+        x44[25] = np.linspace(0.0, 3.8, L, dtype=np.float32)   # Propofol Ct ramp
+        x44[27] = np.linspace(0.0, 4.2, L, dtype=np.float32)   # Remifentanil Ct ramp
+        x44[29] = np.linspace(0.0, 2.2, L, dtype=np.float32)   # Insp agent
+        x44[30] = np.linspace(0.0, 1.4, L, dtype=np.float32)   # Exp agent
+        x44[31] = np.linspace(0.0, 8.0, L, dtype=np.float32)   # Vasopressor ramp
+        x44[36] = 5.0 + (np.arange(L) > L // 2).astype(np.float32) * 3.0  # PEEP step
+        x44[37] = 18.0 + (np.arange(L) > L // 2).astype(np.float32) * 4.0 # PIP step
+        x44[42] = np.linspace(4.5, 1.8, L, dtype=np.float32)   # Perfusion index drop
+        x44[7, : L // 2] = np.nan
+        mv6 = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+        a8 = np.array([80.0, 74.0, 0.02, 92.0, 34.0, 188.0, 122.0, 62.0], dtype=np.float32)
+        mc = np.array([0.0], dtype=np.float32)
+        dt = np.array([0.0], dtype=np.float32)
+        with torch.no_grad():
+            oq = mq.forward_onnx_tensors(
+                torch.from_numpy(x44)[None], torch.from_numpy(mv6)[None],
+                torch.from_numpy(a8)[None], torch.from_numpy(mc), torch.from_numpy(dt),
+            )
+            of = model.forward_onnx_tensors(
+                torch.from_numpy(x44)[None], torch.from_numpy(mv6)[None],
+                torch.from_numpy(a8)[None], torch.from_numpy(mc), torch.from_numpy(dt),
+            )
+        info["fp16_vs_fp32_max_abs"] = round(float((oq[0] - of[0]).abs().max().item()), 5)
+        inp = np.concatenate([x44.ravel(), mv6, a8, mc, dt]).astype(np.float32)
+        out = np.concatenate([t.numpy().ravel() for t in oq]).astype(np.float32)
+        inp.tofile(ref_dir / "ham_v2_in.f32")
+        out.tofile(ref_dir / "ham_v2_out.f32")
+    return info
+
+
 def export_ham_wav14l_model(
     model: SwinusHAMWav14LModel,
     name: str,
@@ -181,6 +255,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-refs-dir", type=Path, default=None, help="Generate tiny FP16 parity fixtures for cargo test")
     ap.add_argument("--trend-ckpt", type=Path, default=None)
+    ap.add_argument("--v2-ckpt", type=Path, default=None)
     ap.add_argument("--wav14l-ckpt", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args()
@@ -196,6 +271,15 @@ def main() -> None:
                 getattr(mt, nm).bias.normal_(0.0, 0.05)
         it = export_ham_trend_model(mt, "ham-trend-smoke", args.smoke_refs_dir / "ham_trend_ref.bin", cuff_interval=15, ref_dir=args.smoke_refs_dir)
         print("SMOKE TREND:", json.dumps(it), flush=True)
+
+        mv2 = SwinusHAMv2Edge(ctx_len=48, hor_len=24, patch_len=12, d_model=64, depth=2, n_heads=4, recent_len=32, drop=0.0).eval()
+        with torch.no_grad():
+            mv2.hor_dec.bp_coh_step.weight.normal_(0.0, 0.05)
+            mv2.hor_dec.bp_coh_step.bias.normal_(0.0, 0.05)
+            mv2.event_head.weight.normal_(0.0, 0.05)
+            mv2.event_head.bias.normal_(0.0, 0.05)
+        iv2 = export_ham_v2_model(mv2, "ham-v2-smoke", args.smoke_refs_dir / "ham_v2_ref.bin", cuff_interval=15, ref_dir=args.smoke_refs_dir)
+        print("SMOKE HAM-v2 SWH3:", json.dumps(iv2), flush=True)
 
         mw = SwinusHAMWav14LModel(ctx_n=1000, hor_n=250, patch_len=25, d_model=64, depth=2, n_heads=4, drop=0.0, prior_version="v2").eval()
         with torch.no_grad():
@@ -228,6 +312,21 @@ def main() -> None:
             cuff_interval=int(c["cuff_interval_steps"]), ref_dir=args.out_dir / "refs_trend",
         )
         print("EXPORTED TREND:", json.dumps(info), flush=True)
+
+    if args.v2_ckpt is not None:
+        ck = torch.load(args.v2_ckpt, map_location="cpu", weights_only=False)
+        c = ck["config"]
+        m_name = str(c.get("model_name") or ck.get("model_name") or args.v2_ckpt.stem.replace("_best", ""))
+        m = SwinusHAMv2Edge(
+            ctx_len=int(c["ctx_len"]), hor_len=int(c["hor_len"]), patch_len=int(c["patch_len"]),
+            d_model=int(c["d_model"]), depth=int(c["depth"]), n_heads=int(c["n_heads"]), drop=0.0,
+        ).eval()
+        m.load_state_dict(ck["state_dict"], strict=True)
+        info = export_ham_v2_model(
+            m, m_name, args.out_dir / f"{m_name}.bin",
+            cuff_interval=int(c["cuff_interval_steps"]), ref_dir=args.out_dir / "refs_v2",
+        )
+        print("EXPORTED HAM-V2:", json.dumps(info), flush=True)
 
     if args.wav14l_ckpt is not None:
         ck = torch.load(args.wav14l_ckpt, map_location="cpu", weights_only=False)

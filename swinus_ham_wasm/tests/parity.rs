@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::Path;
 use swinus_ham_wasm::ham_trend::{HamTrendModel, N_HAM_CH};
+use swinus_ham_wasm::ham_v2::{HamV2Model, N_HAM44_CH};
 use swinus_ham_wasm::ham_wav14l::{HamWav14Model, N_WAV_CH};
 
 fn read_f32s(path: &Path) -> Vec<f32> {
@@ -166,6 +167,81 @@ fn parity_ham_wav14l_matches_pytorch() {
             &ed.join("ham_wav14l_in.f32"),
             &ed.join("ham_wav14l_out.f32"),
             "REAL TRAINED HAM-Wav-14L",
+        );
+    }
+}
+
+#[test]
+fn parity_ham_v2_matches_pytorch() {
+    let verify_v2 = |bin_p: &Path, in_p: &Path, out_p: &Path, label: &str| {
+        let t0 = std::time::Instant::now();
+        let m = HamV2Model::from_bytes(&fs::read(bin_p).unwrap()).unwrap();
+        let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let inp = read_f32s(in_p);
+        let exp = read_f32s(out_p);
+
+        let l = m.cfg.ctx_len;
+        let x44 = &inp[0..N_HAM44_CH * l];
+        let mut off = N_HAM44_CH * l;
+        let mv6: [f32; 6] = inp[off..off + 6].try_into().unwrap();
+        off += 6;
+        let a8: [f32; 8] = inp[off..off + 8].try_into().unwrap();
+        off += 8;
+        let mc = inp[off];
+        let dt = inp[off + 1];
+
+        let t1 = std::time::Instant::now();
+        let o = m.forward(x44, &mv6, &a8, mc, dt);
+        let run_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let mut got = Vec::new();
+        got.extend_from_slice(&o.map_q21);
+        got.extend_from_slice(&o.sbp_med);
+        got.extend_from_slice(&o.dbp_med);
+        got.extend_from_slice(&o.hr_q7);
+        got.extend_from_slice(&o.ecg_q7);
+        got.extend_from_slice(&o.event_logits);
+        got.extend_from_slice(&o.hypo65_step_logits);
+        got.extend_from_slice(&o.nadir_logits);
+        got.extend_from_slice(&o.traj_k8);
+
+        assert_eq!(got.len(), exp.len(), "HAM-v2 output length mismatch");
+        let mut max_diff = 0f32;
+        let mut worst_i = 0usize;
+        for (i, (&g, &e)) in got.iter().zip(&exp).enumerate() {
+            assert!(g.is_finite(), "non-finite HAM-v2 output at {i}");
+            let d = (g - e).abs();
+            if d > max_diff {
+                max_diff = d;
+                worst_i = i;
+            }
+        }
+        println!(
+            "[PARITY {label}] len={} max_abs_diff={:.6} (at idx {}: got={} exp={}) | load={:.1}ms infer={:.1}ms",
+            got.len(), max_diff, worst_i, got[worst_i], exp[worst_i], load_ms, run_ms
+        );
+        assert!(max_diff < 5e-3, "{label} parity drift too large: {max_diff}");
+    };
+
+    let dir = Path::new("tests/refs");
+    let bin_p = dir.join("ham_v2_ref.bin");
+    if bin_p.exists() {
+        verify_v2(
+            &bin_p,
+            &dir.join("ham_v2_in.f32"),
+            &dir.join("ham_v2_out.f32"),
+            "HAM-v2 SWH3",
+        );
+    }
+    if let Ok(ext_dir) = std::env::var("SWINUS_VERIFY_V2_DIR") {
+        let ed = Path::new(&ext_dir);
+        let bin_name = std::env::var("SWINUS_VERIFY_V2_BIN")
+            .unwrap_or_else(|_| "swinus-ham-v2-edge-14m-1m.bin".to_string());
+        let ref_sub = std::env::var("SWINUS_VERIFY_V2_REF").unwrap_or_else(|_| "refs_v2".to_string());
+        verify_v2(
+            &ed.join(&bin_name),
+            &ed.join(&ref_sub).join("ham_v2_in.f32"),
+            &ed.join(&ref_sub).join("ham_v2_out.f32"),
+            &format!("REAL TRAINED {bin_name}"),
         );
     }
 }

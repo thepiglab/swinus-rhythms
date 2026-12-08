@@ -404,7 +404,7 @@ impl HamTrendModel {
     }
 }
 
-fn cdf_event_priors(map_q21: &[f32], hr_q7: &[f32], ecg_q7: &[f32], st_base: f32, h: usize) -> [f32; 9] {
+pub(crate) fn cdf_event_priors(map_q21: &[f32], hr_q7: &[f32], ecg_q7: &[f32], st_base: f32, h: usize) -> [f32; 9] {
     let h_s = 30usize.min(h);
     let h_m = 90usize.min(h);
     let mut out = [0f32; 9];
