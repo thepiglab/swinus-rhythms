@@ -117,9 +117,26 @@ def export_ham_v2_model(
     out_bin: Path,
     cuff_interval: int = 90,
     ref_dir: Path | None = None,
+    enforce_no_sinkhole: bool = True,
 ) -> dict[str, Any]:
-    skip = {"hor_dec.W_up", "hor_dec.L_cumsum_21", "hor_dec.L_cumsum_7", "lo5_buf", "hi5_buf"}
-    sd = model.cpu().eval().state_dict()
+    skip = {
+        "hor_dec.W_up",
+        "hor_dec.L_cumsum_21",
+        "hor_dec.L_cumsum_7",
+        "hor_dec.step_pos_basis",
+        "hor_dec.step_pos_proj.weight",
+        "hor_dec.step_pos_proj.bias",
+        "lo5_buf",
+        "hi5_buf",
+    }
+    model = model.cpu().eval()
+    sd = dict(model.state_dict())
+    # Materialize smooth Fourier step_pos -> dense [1, H, D] `hor_dec.step_pos` (100% SWH3 Rust WASM compatible!)
+    with torch.no_grad():
+        sp_dense = model.hor_dec.get_step_pos().detach().float().cpu()
+    sd["hor_dec.step_pos"] = sp_dense
+    for k_rm in ("hor_dec.step_pos_basis", "hor_dec.step_pos_proj.weight", "hor_dec.step_pos_proj.bias"):
+        sd.pop(k_rm, None)
     specs, deq = _quantize_state_fp16(sd, skip)
     cfg = {
         "name": name,
@@ -133,50 +150,83 @@ def export_ham_v2_model(
         "n_queries": int(model.hor_dec.n_queries),
         "cuff_interval": int(cuff_interval),
     }
-    _write_bin(out_bin, b"SWH3", cfg, specs)
 
-    info: dict[str, Any] = {"bin_mb": round(out_bin.stat().st_size / 1e6, 2), "magic": "SWH3", "cfg": cfg}
+    # Automatic No-Sinkhole Smoothness Gate on materialized `hor_dec.step_pos` + FP16 forward pass!
+    sp_np = sp_dense[0].numpy()  # [H, D]
+    row_norms = np.linalg.norm(sp_np, axis=-1)
+    med_norm = float(np.median(row_norms))
+    if sp_np.shape[0] >= 3:
+        nb_diff = np.linalg.norm(sp_np[1:-1] - 0.5 * (sp_np[:-2] + sp_np[2:]), axis=-1)
+        max_sp_jump_idx = int(np.argmax(nb_diff) + 1)
+        max_sp_jump_ratio = float(nb_diff.max() / max(med_norm, 1e-6))
+    else:
+        max_sp_jump_idx, max_sp_jump_ratio = 0, 0.0
+
+    mq = SwinusHAMv2Edge(
+        ctx_len=cfg["ctx_len"], hor_len=cfg["hor_len"], patch_len=cfg["patch_len"],
+        d_model=cfg["d_model"], depth=cfg["depth"], n_heads=cfg["n_heads"],
+        recent_len=cfg["recent_len"], drop=0.0, smooth_step_pos=False,
+    ).eval()
+    mq.load_state_dict(deq, strict=True)
+    rng = np.random.default_rng(2028)
+    L = cfg["ctx_len"]
+    x44 = (80.0 + rng.normal(0, 5.0, (N_HAM44_CH, L))).astype(np.float32)
+    x44[0, L // 2] = 195.0  # inject arterial flush spike to verify causal despiker parity!
+    x44[1] = 122.0 + rng.normal(0, 6.0, L).astype(np.float32)
+    x44[2] = 62.0 + rng.normal(0, 4.0, L).astype(np.float32)
+    x44[3] = 74.0 + rng.normal(0, 4.0, L).astype(np.float32)
+    x44[22] = rng.normal(0.02, 0.06, L).astype(np.float32)
+    x44[24:44] = np.nan
+    # Exercise active anesthesia / vasopressor / ventilator / perfusion-index causal tracks!
+    x44[25] = np.linspace(0.0, 3.8, L, dtype=np.float32)   # Propofol Ct ramp
+    x44[27] = np.linspace(0.0, 4.2, L, dtype=np.float32)   # Remifentanil Ct ramp
+    x44[29] = np.linspace(0.0, 2.2, L, dtype=np.float32)   # Insp agent
+    x44[30] = np.linspace(0.0, 1.4, L, dtype=np.float32)   # Exp agent
+    x44[31] = np.linspace(0.0, 8.0, L, dtype=np.float32)   # Vasopressor ramp
+    x44[36] = 5.0 + (np.arange(L) > L // 2).astype(np.float32) * 3.0  # PEEP step
+    x44[37] = 18.0 + (np.arange(L) > L // 2).astype(np.float32) * 4.0 # PIP step
+    x44[42] = np.linspace(4.5, 1.8, L, dtype=np.float32)   # Perfusion index drop
+    x44[7, : L // 2] = np.nan
+    mv6 = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+    a8 = np.array([80.0, 74.0, 0.02, 92.0, 34.0, 188.0, 122.0, 62.0], dtype=np.float32)
+    mc = np.array([0.0], dtype=np.float32)
+    dt = np.array([0.0], dtype=np.float32)
+    with torch.no_grad():
+        oq = mq.forward_onnx_tensors(
+            torch.from_numpy(x44)[None], torch.from_numpy(mv6)[None],
+            torch.from_numpy(a8)[None], torch.from_numpy(mc), torch.from_numpy(dt),
+        )
+        of = model.forward_onnx_tensors(
+            torch.from_numpy(x44)[None], torch.from_numpy(mv6)[None],
+            torch.from_numpy(a8)[None], torch.from_numpy(mc), torch.from_numpy(dt),
+        )
+    q50_curve = oq[0][0, :, 10].numpy()
+    if q50_curve.shape[0] >= 3:
+        gl = np.abs(q50_curve[1:-1] - 0.5 * (q50_curve[:-2] + q50_curve[2:]))
+        max_glitch_mmhg = float(gl.max())
+        max_glitch_idx = int(np.argmax(gl) + 1)
+    else:
+        max_glitch_mmhg, max_glitch_idx = 0.0, 0
+
+    if enforce_no_sinkhole and (max_glitch_mmhg > 1.5 or max_sp_jump_ratio > 0.75):
+        raise RuntimeError(
+            f"[NO-SINKHOLE GATE FAILED for {name}] max_step_glitch={max_glitch_mmhg:.3f} mmHg (idx={max_glitch_idx}), "
+            f"step_pos_jump_ratio={max_sp_jump_ratio:.3f} (idx={max_sp_jump_idx}). Refusing to export sinkhole model!"
+        )
+
+    _write_bin(out_bin, b"SWH3", cfg, specs)
+    info: dict[str, Any] = {
+        "bin_mb": round(out_bin.stat().st_size / 1e6, 2),
+        "magic": "SWH3",
+        "cfg": cfg,
+        "fp16_vs_fp32_max_abs": round(float((oq[0] - of[0]).abs().max().item()), 5),
+        "step_pos_max_jump_ratio": round(max_sp_jump_ratio, 4),
+        "step_pos_max_jump_idx": max_sp_jump_idx,
+        "max_step_glitch_mmhg": round(max_glitch_mmhg, 4),
+        "max_step_glitch_idx": max_glitch_idx,
+    }
     if ref_dir is not None:
         ref_dir.mkdir(parents=True, exist_ok=True)
-        mq = SwinusHAMv2Edge(
-            ctx_len=cfg["ctx_len"], hor_len=cfg["hor_len"], patch_len=cfg["patch_len"],
-            d_model=cfg["d_model"], depth=cfg["depth"], n_heads=cfg["n_heads"],
-            recent_len=cfg["recent_len"], drop=0.0,
-        ).eval()
-        mq.load_state_dict(deq, strict=True)
-        rng = np.random.default_rng(2028)
-        L = cfg["ctx_len"]
-        x44 = (80.0 + rng.normal(0, 5.0, (N_HAM44_CH, L))).astype(np.float32)
-        x44[0, L // 2] = 195.0  # inject arterial flush spike to verify causal despiker parity!
-        x44[1] = 122.0 + rng.normal(0, 6.0, L).astype(np.float32)
-        x44[2] = 62.0 + rng.normal(0, 4.0, L).astype(np.float32)
-        x44[3] = 74.0 + rng.normal(0, 4.0, L).astype(np.float32)
-        x44[22] = rng.normal(0.02, 0.06, L).astype(np.float32)
-        x44[24:44] = np.nan
-        # Exercise active anesthesia / vasopressor / ventilator / perfusion-index causal tracks!
-        x44[25] = np.linspace(0.0, 3.8, L, dtype=np.float32)   # Propofol Ct ramp
-        x44[27] = np.linspace(0.0, 4.2, L, dtype=np.float32)   # Remifentanil Ct ramp
-        x44[29] = np.linspace(0.0, 2.2, L, dtype=np.float32)   # Insp agent
-        x44[30] = np.linspace(0.0, 1.4, L, dtype=np.float32)   # Exp agent
-        x44[31] = np.linspace(0.0, 8.0, L, dtype=np.float32)   # Vasopressor ramp
-        x44[36] = 5.0 + (np.arange(L) > L // 2).astype(np.float32) * 3.0  # PEEP step
-        x44[37] = 18.0 + (np.arange(L) > L // 2).astype(np.float32) * 4.0 # PIP step
-        x44[42] = np.linspace(4.5, 1.8, L, dtype=np.float32)   # Perfusion index drop
-        x44[7, : L // 2] = np.nan
-        mv6 = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
-        a8 = np.array([80.0, 74.0, 0.02, 92.0, 34.0, 188.0, 122.0, 62.0], dtype=np.float32)
-        mc = np.array([0.0], dtype=np.float32)
-        dt = np.array([0.0], dtype=np.float32)
-        with torch.no_grad():
-            oq = mq.forward_onnx_tensors(
-                torch.from_numpy(x44)[None], torch.from_numpy(mv6)[None],
-                torch.from_numpy(a8)[None], torch.from_numpy(mc), torch.from_numpy(dt),
-            )
-            of = model.forward_onnx_tensors(
-                torch.from_numpy(x44)[None], torch.from_numpy(mv6)[None],
-                torch.from_numpy(a8)[None], torch.from_numpy(mc), torch.from_numpy(dt),
-            )
-        info["fp16_vs_fp32_max_abs"] = round(float((oq[0] - of[0]).abs().max().item()), 5)
         inp = np.concatenate([x44.ravel(), mv6, a8, mc, dt]).astype(np.float32)
         out = np.concatenate([t.numpy().ravel() for t in oq]).astype(np.float32)
         inp.tofile(ref_dir / "ham_v2_in.f32")
@@ -257,6 +307,7 @@ def main() -> None:
     ap.add_argument("--trend-ckpt", type=Path, default=None)
     ap.add_argument("--v2-ckpt", type=Path, default=None)
     ap.add_argument("--wav14l-ckpt", type=Path, default=None)
+    ap.add_argument("--allow-sinkhole", action="store_true", help="Bypass automatic No-Sinkhole smoothness gate (diagnostics only)")
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -317,14 +368,17 @@ def main() -> None:
         ck = torch.load(args.v2_ckpt, map_location="cpu", weights_only=False)
         c = ck["config"]
         m_name = str(c.get("model_name") or ck.get("model_name") or args.v2_ckpt.stem.replace("_best", ""))
+        use_smooth = any(k.endswith("hor_dec.step_pos_proj.weight") for k in ck["state_dict"].keys())
         m = SwinusHAMv2Edge(
             ctx_len=int(c["ctx_len"]), hor_len=int(c["hor_len"]), patch_len=int(c["patch_len"]),
-            d_model=int(c["d_model"]), depth=int(c["depth"]), n_heads=int(c["n_heads"]), drop=0.0,
+            d_model=int(c["d_model"]), depth=int(c["depth"]), n_heads=int(c["n_heads"]),
+            drop=0.0, smooth_step_pos=use_smooth,
         ).eval()
         m.load_state_dict(ck["state_dict"], strict=True)
         info = export_ham_v2_model(
             m, m_name, args.out_dir / f"{m_name}.bin",
             cuff_interval=int(c["cuff_interval_steps"]), ref_dir=args.out_dir / "refs_v2",
+            enforce_no_sinkhole=(not args.allow_sinkhole),
         )
         print("EXPORTED HAM-V2:", json.dumps(info), flush=True)
 

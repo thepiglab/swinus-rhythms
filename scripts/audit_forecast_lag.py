@@ -371,6 +371,15 @@ def audit_model_lag(
             "q50_median_chord_dev_mmhg": round(q50_med_dev, 2),
             "q50_curvature_ratio": round(q50_med_dev / max(true_med_dev, 1e-3), 3),
         }
+        if hor_len >= 3:
+            mean_q50 = np.nanmean(pred_q50, axis=0)
+            gl50 = np.abs(mean_q50[1:-1] - 0.5 * (mean_q50[:-2] + mean_q50[2:]))
+            curvature_summary["q50_max_step_glitch_mmhg"] = round(float(np.nanmax(gl50)), 3)
+            curvature_summary["q50_max_step_glitch_idx"] = int(np.nanargmax(gl50) + 1)
+            mean_q25 = np.nanmean(pred_q25, axis=0)
+            gl25 = np.abs(mean_q25[1:-1] - 0.5 * (mean_q25[:-2] + mean_q25[2:]))
+            curvature_summary["q25_max_step_glitch_mmhg"] = round(float(np.nanmax(gl25)), 3)
+            curvature_summary["q25_max_step_glitch_idx"] = int(np.nanargmax(gl25) + 1)
         if pred_traj_k8 is not None and np.isfinite(pred_traj_k8[full_ok]).all():
             tk = pred_traj_k8[full_ok]  # [M, 8, H]
             tk_dev = _chord_max_dev(tk)  # [M, 8]

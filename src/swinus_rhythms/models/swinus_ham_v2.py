@@ -324,13 +324,23 @@ class HAMv2HorizonDecoder(nn.Module):
     context memory tokens + exact minute-by-minute `hypo65_step_logits` & `nadir_logits`!
     """
 
-    def __init__(self, hor_len: int, d_model: int = 256, n_heads: int = 8, n_queries: int = 16, drop: float = 0.08):
+    def __init__(
+        self,
+        hor_len: int,
+        d_model: int = 256,
+        n_heads: int = 8,
+        n_queries: int = 16,
+        drop: float = 0.08,
+        smooth_step_pos: bool = True,
+        n_fourier: int = 6,
+    ):
         super().__init__()
         self.hor_len = hor_len
         self.d_model = d_model
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.n_queries = n_queries
+        self.smooth_step_pos = bool(smooth_step_pos)
 
         self.hor_queries = nn.Parameter(torch.randn(1, n_queries, d_model) * 0.02)
         self.q_norm = nn.LayerNorm(d_model)
@@ -356,7 +366,25 @@ class HAMv2HorizonDecoder(nn.Module):
             W_up[lo[h], h] += 1.0 - frac[h]
             W_up[hi[h], h] += frac[h]
         self.register_buffer("W_up", W_up)
-        self.step_pos = nn.Parameter(torch.randn(1, hor_len, d_model) * 0.015)
+        if self.smooth_step_pos:
+            # Smooth low-frequency Fourier + linear ramp basis [1, H, 2*K_f + 1]:
+            # mathematically eliminates 1-step positional spikes/sinkholes at any single horizon index!
+            kf = min(int(n_fourier), max(2, hor_len // 10))
+            t_lin = torch.linspace(-1.0, 1.0, hor_len, dtype=torch.float32)
+            basis_cols = [t_lin]
+            for fk in range(1, kf + 1):
+                ang = float(fk) * math.pi * t_lin
+                basis_cols.append(torch.sin(ang))
+                basis_cols.append(torch.cos(ang))
+            basis = torch.stack(basis_cols, dim=-1).unsqueeze(0)  # [1, H, 2*K_f + 1]
+            self.register_buffer("step_pos_basis", basis)
+            self.step_pos_proj = nn.Linear(basis.shape[-1], d_model)
+            nn.init.normal_(self.step_pos_proj.weight, 0.0, 0.015 / math.sqrt(float(basis.shape[-1])))
+            nn.init.zeros_(self.step_pos_proj.bias)
+            self.step_pos = None
+        else:
+            self.step_pos = nn.Parameter(torch.randn(1, hor_len, d_model) * 0.015)
+            self.step_pos_proj = None
 
         # Per-step output heads (compact, temporally structured, zero 1.9M flat bottleneck!)
         self.step_norm = nn.LayerNorm(d_model)
@@ -378,6 +406,13 @@ class HAMv2HorizonDecoder(nn.Module):
         self.register_buffer("L_cumsum_21", torch.tril(torch.ones(21, 21, dtype=torch.float32)).T)
         self.register_buffer("L_cumsum_7", torch.tril(torch.ones(7, 7, dtype=torch.float32)).T)
 
+    def get_step_pos(self) -> Tensor:
+        """Return smooth `[1, H, D]` horizon step embedding (materializable to `SWH3` `hor_dec.step_pos`)."""
+        if self.smooth_step_pos and self.step_pos_proj is not None:
+            return self.step_pos_proj(self.step_pos_basis)
+        assert self.step_pos is not None
+        return self.step_pos
+
     def decode_step_features(self, mem: Tensor, glob: Tensor) -> Tensor:
         """Cross-attend `K_h = 16` horizon queries over `mem: [B, M, D]` -> `[B, H, D]`."""
         B, M, D = mem.shape
@@ -393,17 +428,19 @@ class HAMv2HorizonDecoder(nn.Module):
         hq = q_in + self.o_proj(ctx)
         hq = hq + self.ffn(self.ffn_norm(hq))
         # Bilinear basis upsample [B, K_h, D] -> [B, H, D] via pure MatMul!
-        hs = torch.matmul(hq.transpose(1, 2), self.W_up).transpose(1, 2) + self.step_pos
+        hs = torch.matmul(hq.transpose(1, 2), self.W_up).transpose(1, 2) + self.get_step_pos()
         return self.step_norm(hs)
 
 
 class _HAMv2FMHead(nn.Module):
     """Foundation-Model v2 Refinement Head combining FM 6-target quantiles + Horizon Cross-Attention."""
 
-    def __init__(self, hor_len: int, d_refine: int = 256, n_heads: int = 8):
+    def __init__(self, hor_len: int, d_refine: int = 256, n_heads: int = 8, smooth_step_pos: bool = True):
         super().__init__()
         self.hor_len = hor_len
-        self.hor_dec = HAMv2HorizonDecoder(hor_len=hor_len, d_model=d_refine, n_heads=n_heads, n_queries=16)
+        self.hor_dec = HAMv2HorizonDecoder(
+            hor_len=hor_len, d_model=d_refine, n_heads=n_heads, n_queries=16, smooth_step_pos=smooth_step_pos,
+        )
         self.map_fuse = nn.Sequential(
             nn.Linear(d_refine + 21 + 10, d_refine),
             nn.GELU(),
@@ -505,25 +542,30 @@ class _HAMv2FMHead(nn.Module):
         tk_raw = self.hor_dec.traj_k8_step(h_step).transpose(1, 2)  # [B, 8, H]
         traj_k8 = (map_med[:, None, :] + sc_map[:, :, None] * tk_raw).clamp(TGT_LO[0], TGT_HI[0])
 
-        # 9 clinical alerts anchored to BOTH quantile CDF AND step-hazard peak!
+        # 9 clinical alerts anchored to BOTH quantile CDF AND step-hazard peak (detached so l_ev never distorts quantiles!)
         h_s, h_m = min(30, H), min(90, H)
-        s1 = (map_q7[:, :h_s, :].amin(dim=1) - 65.0) / 10.0
-        s2 = (map_q7[:, :h_m, :].amin(dim=1) - 65.0) / 10.0
-        s3 = (map_q7.amin(dim=1) - 65.0) / 10.0
+        mq7_d = map_q7.detach()
+        mmed_d = map_med.detach()
+        hr7_d = hr_q7.detach()
+        ecg7_d = ecg_q7.detach()
+        sh_d = hypo65_step_logits.detach()
+        s1 = (mq7_d[:, :h_s, :].amin(dim=1) - 65.0) / 10.0
+        s2 = (mq7_d[:, :h_m, :].amin(dim=1) - 65.0) / 10.0
+        s3 = (mq7_d.amin(dim=1) - 65.0) / 10.0
         sh_max = torch.stack([
-            hypo65_step_logits[:, :h_s].amax(dim=1),
-            hypo65_step_logits[:, :h_m].amax(dim=1),
-            hypo65_step_logits.amax(dim=1),
+            sh_d[:, :h_s].amax(dim=1),
+            sh_d[:, :h_m].amax(dim=1),
+            sh_d.amax(dim=1),
         ], dim=-1).clamp(-6.0, 6.0)
         ev_anc = torch.cat([
             torch.stack([
                 (clean_last_map - 65.0) / 10.0,
                 (clean_last_map - 60.0) / 10.0,
                 sc_map.squeeze(-1) / 10.0,
-                (map_med.amin(dim=1) - clean_last_map) / 10.0,
-                (hr_q7[:, :, 3].amax(dim=1) - 110.0) / 15.0,
-                (50.0 - hr_q7[:, :, 3].amin(dim=1)) / 15.0,
-                (torch.abs(ecg_q7[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
+                (mmed_d.amin(dim=1) - clean_last_map) / 10.0,
+                (hr7_d[:, :, 3].amax(dim=1) - 110.0) / 15.0,
+                (50.0 - hr7_d[:, :, 3].amin(dim=1)) / 15.0,
+                (torch.abs(ecg7_d[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
             ], dim=-1),
             mod_vec6,
             sh_max,
@@ -552,7 +594,7 @@ class _HAMv2FMHead(nn.Module):
 class SwinusHAMv2Timestral(nn.Module):
     """`swinus-ham-v2-209m`: Apache-2.0 Timestral-209M (24-variate causal) + 60-ch BoundaryNet + HorizonDecoder."""
 
-    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256):
+    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256, smooth_step_pos: bool = True):
         super().__init__()
         self.backbone = backbone
         self.hor_len = hor_len
@@ -561,7 +603,7 @@ class SwinusHAMv2Timestral(nn.Module):
         q_src = np.asarray(backbone.config.quantile_knots, dtype=np.float64)
         self.register_buffer("idx_q21", torch.tensor([int(np.argmin(np.abs(q_src - tq))) for tq in Q21_EXACT], dtype=torch.long))
         self.boundary_net = HAMv2BoundaryNet(n_ch=N_V2_IN_CH, recent_len=recent_len, d_model=d_refine)
-        self.head = _HAMv2FMHead(hor_len=hor_len, d_refine=d_refine)
+        self.head = _HAMv2FMHead(hor_len=hor_len, d_refine=d_refine, smooth_step_pos=smooth_step_pos)
 
     def forward(self, x44: Tensor, mod_vec6: Tensor, anchors8: Tensor, mode_cuff: Tensor, dt_cuff: Tensor) -> dict[str, Tensor]:
         from timestral.forecaster import pad_to_patch
@@ -601,7 +643,7 @@ class SwinusHAMv2Timestral(nn.Module):
 class SwinusHAMv2Chronos3DoRA(nn.Module):
     """`swinus-ham-v2-1.5b`: Chronos-3-Large 1.5B DoRA (dora_start=2, 24-variate causal) + HorizonDecoder."""
 
-    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256):
+    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256, smooth_step_pos: bool = True):
         super().__init__()
         self.backbone = backbone
         self.hor_len = hor_len
@@ -610,7 +652,7 @@ class SwinusHAMv2Chronos3DoRA(nn.Module):
         q_src = np.asarray(backbone.chronos_config.quantiles, dtype=np.float64)
         self.register_buffer("idx_q21", torch.tensor([int(np.argmin(np.abs(q_src - tq))) for tq in Q21_EXACT], dtype=torch.long))
         self.boundary_net = HAMv2BoundaryNet(n_ch=N_V2_IN_CH, recent_len=recent_len, d_model=d_refine)
-        self.head = _HAMv2FMHead(hor_len=hor_len, d_refine=d_refine)
+        self.head = _HAMv2FMHead(hor_len=hor_len, d_refine=d_refine, smooth_step_pos=smooth_step_pos)
 
     def forward(self, x44: Tensor, mod_vec6: Tensor, anchors8: Tensor, mode_cuff: Tensor, dt_cuff: Tensor) -> dict[str, Tensor]:
         B, _, L = x44.shape
@@ -652,6 +694,7 @@ class SwinusHAMv2Edge(nn.Module):
         n_heads: int = 8,
         recent_len: int = 128,
         drop: float = 0.06,
+        smooth_step_pos: bool = True,
     ):
         super().__init__()
         self.ctx_len = ctx_len
@@ -680,7 +723,10 @@ class SwinusHAMv2Edge(nn.Module):
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
-        self.hor_dec = HAMv2HorizonDecoder(hor_len=hor_len, d_model=d_model, n_heads=n_heads, n_queries=16, drop=drop)
+        self.hor_dec = HAMv2HorizonDecoder(
+            hor_len=hor_len, d_model=d_model, n_heads=n_heads, n_queries=16, drop=drop,
+            smooth_step_pos=smooth_step_pos,
+        )
         self.event_head = nn.Linear(d_model + 16, 9)
         nn.init.zeros_(self.event_head.weight)
         nn.init.zeros_(self.event_head.bias)
@@ -761,20 +807,24 @@ class SwinusHAMv2Edge(nn.Module):
         traj_k8 = (map_med[:, None, :] + sc_map[:, :, None] * tk_raw).clamp(TGT_LO[0], TGT_HI[0])
 
         h_s, h_m = min(30, self.hor_len), min(90, self.hor_len)
+        mmed_d = map_med.detach()
+        hr7_d = hr_q7.detach()
+        ecg7_d = ecg_q7.detach()
+        sh_d = hypo65_step_logits.detach()
         sh_max = torch.stack([
-            hypo65_step_logits[:, :h_s].amax(dim=1),
-            hypo65_step_logits[:, :h_m].amax(dim=1),
-            hypo65_step_logits.amax(dim=1),
+            sh_d[:, :h_s].amax(dim=1),
+            sh_d[:, :h_m].amax(dim=1),
+            sh_d.amax(dim=1),
         ], dim=-1).clamp(-6.0, 6.0)
         ev_anc = torch.cat([
             torch.stack([
                 (clean_last_map - 65.0) / 10.0,
                 (clean_last_map - 60.0) / 10.0,
                 sc_map.squeeze(-1) / 10.0,
-                (map_med.amin(dim=1) - clean_last_map) / 10.0,
-                (hr_q7[:, :, 3].amax(dim=1) - 110.0) / 15.0,
-                (50.0 - hr_q7[:, :, 3].amin(dim=1)) / 15.0,
-                (torch.abs(ecg_q7[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
+                (mmed_d.amin(dim=1) - clean_last_map) / 10.0,
+                (hr7_d[:, :, 3].amax(dim=1) - 110.0) / 15.0,
+                (50.0 - hr7_d[:, :, 3].amin(dim=1)) / 15.0,
+                (torch.abs(ecg7_d[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
             ], dim=-1),
             mod_vec6,
             sh_max,
@@ -1246,20 +1296,24 @@ def _ham_v2_antilag_loss(
         idx_grid = torch.arange(H, device=y6.device)[None, :]
         cdf_true = (idx_grid >= y_nadir_idx[valid_drop, None]).float()
         l_nadir_emd = torch.abs(cdf_pred - cdf_true).mean() * 4.0  # normalized to ~[0, 2]
-        pred_nadir_med = med[valid_drop].amin(dim=1)
-        pred_nadir_q25 = q25[valid_drop].amin(dim=1)
+        # Supervise predicted depth AT THE TRUE PATIENT NADIR STEP `y_nadir_idx` (zero `amin(dim=1)` loophole!)
+        b_vd = torch.where(valid_drop)[0]
+        ni_vd = y_nadir_idx[b_vd]
+        pred_nadir_med = med[b_vd, ni_vd]
+        pred_nadir_q25 = q25[b_vd, ni_vd]
         l_nadir_val = (
-            0.5 * F.smooth_l1_loss(pred_nadir_med, y_nadir_val[valid_drop], beta=3.0)
-            + 0.5 * F.smooth_l1_loss(pred_nadir_q25, y_nadir_val[valid_drop], beta=3.0)
+            0.5 * F.smooth_l1_loss(pred_nadir_med, y_nadir_val[b_vd], beta=3.0)
+            + 0.5 * F.smooth_l1_loss(pred_nadir_q25, y_nadir_val[b_vd], beta=3.0)
         ) / 10.0
     else:
         l_nadir_emd = torch.zeros((), device=y6.device)
         l_nadir_val = torch.zeros((), device=y6.device)
 
-    # Alert-trajectory consistency: when true new-onset hypo<65 happens, penalize q25 staying above 65!
-    hypo_ep = (ev_m[:, 2] > 0.5) & (ev_y[:, 2] > 0.5) & (last_map >= 68.0)
-    if hypo_ep.sum() >= 1:
-        l_consist = F.relu(q25[hypo_ep].amin(dim=1) - 65.0).mean() / 10.0
+    # Alert-trajectory consistency: penalize q25 staying above 65 mmHg AT THE ACTUAL HYPOTENSIVE STEPS (y_map < 65)!
+    # (Eliminates the `q25.amin(dim=1)` reward-hacking shortcut!)
+    hypo_steps = (m_map > 0.5) & (y_map < 65.0) & (last_map >= 68.0).unsqueeze(1)
+    if bool(hypo_steps.any()):
+        l_consist = F.relu(q25[hypo_steps] - 65.0).mean() / 10.0
     else:
         l_consist = torch.zeros((), device=y6.device)
 
@@ -1499,6 +1553,12 @@ def eval_ham_v2_mode(
     real_curv = float(np.median(real_curvs)) if real_curvs else 10.0
     res["med_curv_mmhg"] = round(med_curv, 2)
     res["real_curv_mmhg"] = round(real_curv, 2)
+    if H >= 3:
+        # Detect any fixed-index 1-step horizon sinkhole/spike averaged across val predictions!
+        mean_curve = med.mean(axis=0)
+        glitch = np.abs(mean_curve[1:-1] - 0.5 * (mean_curve[:-2] + mean_curve[2:]))
+        res["max_step_glitch_mmhg"] = round(float(glitch.max()), 3)
+        res["max_step_glitch_idx"] = int(np.argmax(glitch) + 1)
     if tk_l:
         tk_all = np.concatenate(tk_l, axis=0)  # [N, 8, H]
         tk_chord = tk_all[:, :, :1] * (1.0 - t_grid[:, None, :]) + tk_all[:, :, -1:] * t_grid[:, None, :]
@@ -1524,6 +1584,7 @@ def build_ham_v2_model(
     dora_scope: str,
     dora_dropout: float,
     device: torch.device,
+    smooth_step_pos: bool = True,
 ) -> tuple[nn.Module, list[dict[str, Any]]]:
     if arch == "ham_v2_timestral":
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1531,7 +1592,7 @@ def build_ham_v2_model(
         from timestral import load_model
 
         base_ts = load_model(hf_repo, device="cpu", dtype=torch.float32, local_files_only=True)
-        model = SwinusHAMv2Timestral(backbone=base_ts, hor_len=hor_len, d_refine=d_model).to(device)
+        model = SwinusHAMv2Timestral(backbone=base_ts, hor_len=hor_len, d_refine=d_model, smooth_step_pos=smooth_step_pos).to(device)
         model.backbone.transformer.rope.rebuild_inv_freq()
         for p in model.backbone.parameters():
             p.requires_grad_(False)
@@ -1563,7 +1624,7 @@ def build_ham_v2_model(
 
         pipe = BaseChronosPipeline.from_pretrained(hf_repo, device_map="cpu", dtype=torch.float32, local_files_only=True)
         base = pipe.model
-        model = SwinusHAMv2Chronos3DoRA(backbone=base, hor_len=hor_len, d_refine=d_model).to(device)
+        model = SwinusHAMv2Chronos3DoRA(backbone=base, hor_len=hor_len, d_refine=d_model, smooth_step_pos=smooth_step_pos).to(device)
         for p in model.backbone.parameters():
             p.requires_grad_(False)
         blocks = model.backbone.encoder.block
@@ -1594,6 +1655,7 @@ def build_ham_v2_model(
         model = SwinusHAMv2Edge(
             ctx_len=ctx_len, hor_len=hor_len, patch_len=patch_len,
             d_model=d_model, depth=depth, n_heads=n_heads, drop=drop,
+            smooth_step_pos=smooth_step_pos,
         ).to(device)
         return model, [{"named_params": list(model.named_parameters()), "group_tag": "head"}]
 
@@ -1603,6 +1665,8 @@ def build_ham_v2_model(
 def load_ham_v2_checkpoint(ckpt_path: Path, device: torch.device) -> nn.Module:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
+    sd_keys = ck["state_dict"].keys()
+    use_smooth = any(k.endswith("hor_dec.step_pos_proj.weight") for k in sd_keys)
     mod, _ = build_ham_v2_model(
         arch=str(ck["arch"]),
         hf_repo=str(cfg.get("hf_repo", "mistralai/Timestral-209M")),
@@ -1619,6 +1683,7 @@ def load_ham_v2_checkpoint(ckpt_path: Path, device: torch.device) -> nn.Module:
         dora_scope=str(cfg.get("dora_scope", "attn")),
         dora_dropout=0.0,
         device=device,
+        smooth_step_pos=use_smooth,
     )
     mod.load_state_dict(ck["state_dict"], strict=False)
     for p in mod.parameters():
@@ -1813,7 +1878,7 @@ def main() -> None:
                 f"  [VAL {args.model_name}@{step}] COMP_BP={comp_bp:.4f} | "
                 f"INV_CAUSAL(crps={inv_c['crps']:.4f} mae={inv_c['mae']:.3f} cov90={inv_c['cov90']:.3f} "
                 f"r_antic={inv_c['r_antic_mid']:.3f}/{inv_c['r_antic_full']:.3f} dir8={inv_c['dir_acc_ge8_mid']:.3f} "
-                f"nadT={inv_c['nadir_t_mae_min']}m c65T={inv_c['cross65_q25_t_mae_min']}m curv={inv_c.get('traj_curv_ratio', 0):.2f}x) | "
+                f"nadT={inv_c['nadir_t_mae_min']}m c65T={inv_c['cross65_q25_t_mae_min']}m curv={inv_c.get('traj_curv_ratio', 0):.2f}x glitch={inv_c.get('max_step_glitch_mmhg', 0):.2f}) | "
                 f"VITALS_ONLY(crps={inv_v['crps']:.4f} r_antic={inv_v['r_antic_mid']:.3f}/{inv_v['r_antic_full']:.3f}) | "
                 f"CUFF(crps={cuff['crps']:.4f}) | NO_ECG(crps={noecg['crps']:.4f})",
                 flush=True,

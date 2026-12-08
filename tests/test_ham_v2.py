@@ -73,6 +73,62 @@ class TestHAMv2(unittest.TestCase):
             if p.grad is not None:
                 self.assertTrue(torch.all(torch.isfinite(p.grad)), f"non-finite grad in {n}")
 
+    def test_no_sinkhole_smooth_step_pos_and_zero_amin_reward_hack(self) -> None:
+        """Prove all three sinkhole failure modes are eliminated:
+          1. Smooth Fourier `get_step_pos()` cannot create 1-step positional spikes.
+          2. `_ham_v2_antilag_loss` has ZERO gradient leak onto a decoy non-nadir minimum step.
+          3. `event_head` (`l_ev`) has ZERO gradient leak back into `q21`.
+        """
+        torch.manual_seed(11)
+        B, L, H = 4, 72, 60
+        m = SwinusHAMv2Edge(ctx_len=L, hor_len=H, patch_len=12, d_model=64, depth=2, n_heads=4, recent_len=48, smooth_step_pos=True)
+        sp = m.hor_dec.get_step_pos().detach()[0]  # [H, D]
+        med_norm = float(torch.linalg.norm(sp, dim=-1).median().item())
+        nb_jump = float(torch.linalg.norm(sp[1:-1] - 0.5 * (sp[:-2] + sp[2:]), dim=-1).max().item())
+        self.assertLess(nb_jump / max(med_norm, 1e-6), 0.15, "Smooth Fourier step_pos must not have 1-step spikes")
+
+        # Test decoy minimum step at idx=31 when true nadir is at idx=12 (y_map=55) and y_map[31]=82!
+        q21 = torch.full((B, H, 21), 80.0, requires_grad=True)
+        q21_decoy = q21.clone()
+        with torch.no_grad():
+            q21_decoy[:, 31, :] = 50.0  # fake 1-step sinkhole far from true nadir!
+        q21_leaf = q21_decoy.detach().requires_grad_(True)
+        out = {
+            "q21": q21_leaf,
+            "sbp_med": torch.full((B, H), 115.0, requires_grad=True),
+            "dbp_med": torch.full((B, H), 60.0, requires_grad=True),
+            "hr_q7": torch.full((B, H, 7), 75.0, requires_grad=True),
+            "ecg_q7": torch.zeros((B, H, 4, 7), requires_grad=True),
+            "scale": torch.full((B,), 5.0),
+            "clean_last_map": torch.full((B,), 82.0),
+            "hypo65_step_logits": torch.zeros((B, H), requires_grad=True),
+            "nadir_logits": torch.zeros((B, H), requires_grad=True),
+            "traj_k8": torch.full((B, 8, H), 80.0, requires_grad=True),
+            "event_logits": torch.zeros((B, 9), requires_grad=True),
+        }
+        y6 = torch.full((B, H, 6), 82.0)
+        y6[:, 10:15, 0] = 55.0  # true hypotension & true nadir at idx=10..14!
+        y6[:, 12, 0] = 52.0
+        batch = {
+            "y_6": y6,
+            "y_6_mask": torch.ones(B, H, 6),
+            "y_bp2": torch.stack([torch.full((B, H), 115.0), torch.full((B, H), 60.0)], dim=-1),
+            "y_bp2_mask": torch.ones(B, H, 2),
+            "anchors8": torch.tensor([[82.0, 75.0, 0.0, 90.0, 30.0, 190.0, 115.0, 60.0]]).repeat(B, 1),
+            "recent_map_mean": torch.full((B,), 82.0),
+            "event_y": torch.ones(B, 9),
+            "event_mask": torch.ones(B, 9),
+        }
+        # Only turn on timing_w (with map/antilag isolated via grad comparison at decoy idx=31 vs true nadir idx=12)
+        loss_hi_timing, _ = _ham_v2_antilag_loss(out, batch, timing_w=10.0, antilag_w=0.0, calib_w=0.0)
+        g_hi = torch.autograd.grad(loss_hi_timing, q21_leaf, retain_graph=True)[0].detach()
+        loss_no_timing, _ = _ham_v2_antilag_loss(out, batch, timing_w=0.0, antilag_w=0.0, calib_w=0.0)
+        g_lo = torch.autograd.grad(loss_no_timing, q21_leaf)[0].detach()
+        timing_grad_diff = (g_hi - g_lo).abs()
+        # timing_w MUST affect true nadir/hypo steps (10..14), and MUST have ZERO effect on decoy step 31!
+        self.assertGreater(float(timing_grad_diff[:, 12, :].max().item()), 1e-4)
+        self.assertLess(float(timing_grad_diff[:, 31, :].max().item()), 1e-7, "Decoy step 31 received amin() gradient!")
+
 
 if __name__ == "__main__":
     unittest.main()

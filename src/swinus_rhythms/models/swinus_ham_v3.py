@@ -193,8 +193,8 @@ class HAMv3FutureCtrlNet(nn.Module):
 class _HAMv3FMHead(_HAMv2FMHead):
     """`HAM-v3` Foundation-Model Refinement Head: 100% weight-compatible with `_HAMv2FMHead` + `fut_ctrl_net`!"""
 
-    def __init__(self, hor_len: int, d_refine: int = 256, n_heads: int = 8):
-        super().__init__(hor_len=hor_len, d_refine=d_refine, n_heads=n_heads)
+    def __init__(self, hor_len: int, d_refine: int = 256, n_heads: int = 8, smooth_step_pos: bool = True):
+        super().__init__(hor_len=hor_len, d_refine=d_refine, n_heads=n_heads, smooth_step_pos=smooth_step_pos)
         self.fut_ctrl_net = HAMv3FutureCtrlNet(d_model=d_refine, n_ctrl=N_FUT_CTRL)
 
     def forward(
@@ -274,23 +274,28 @@ class _HAMv3FMHead(_HAMv2FMHead):
         traj_k8 = (map_med[:, None, :] + sc_map[:, :, None] * tk_raw).clamp(TGT_LO[0], TGT_HI[0])
 
         h_s, h_m = min(30, H), min(90, H)
-        s1 = (map_q7[:, :h_s, :].amin(dim=1) - 65.0) / 10.0
-        s2 = (map_q7[:, :h_m, :].amin(dim=1) - 65.0) / 10.0
-        s3 = (map_q7.amin(dim=1) - 65.0) / 10.0
+        mq7_d = map_q7.detach()
+        mmed_d = map_med.detach()
+        hr7_d = hr_q7.detach()
+        ecg7_d = ecg_q7.detach()
+        sh_d = hypo65_step_logits.detach()
+        s1 = (mq7_d[:, :h_s, :].amin(dim=1) - 65.0) / 10.0
+        s2 = (mq7_d[:, :h_m, :].amin(dim=1) - 65.0) / 10.0
+        s3 = (mq7_d.amin(dim=1) - 65.0) / 10.0
         sh_max = torch.stack([
-            hypo65_step_logits[:, :h_s].amax(dim=1),
-            hypo65_step_logits[:, :h_m].amax(dim=1),
-            hypo65_step_logits.amax(dim=1),
+            sh_d[:, :h_s].amax(dim=1),
+            sh_d[:, :h_m].amax(dim=1),
+            sh_d.amax(dim=1),
         ], dim=-1).clamp(-6.0, 6.0)
         ev_anc = torch.cat([
             torch.stack([
                 (clean_last_map - 65.0) / 10.0,
                 (clean_last_map - 60.0) / 10.0,
                 sc_map.squeeze(-1) / 10.0,
-                (map_med.amin(dim=1) - clean_last_map) / 10.0,
-                (hr_q7[:, :, 3].amax(dim=1) - 110.0) / 15.0,
-                (50.0 - hr_q7[:, :, 3].amin(dim=1)) / 15.0,
-                (torch.abs(ecg_q7[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
+                (mmed_d.amin(dim=1) - clean_last_map) / 10.0,
+                (hr7_d[:, :, 3].amax(dim=1) - 110.0) / 15.0,
+                (50.0 - hr7_d[:, :, 3].amin(dim=1)) / 15.0,
+                (torch.abs(ecg7_d[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
             ], dim=-1),
             mod_vec6,
             sh_max,
@@ -319,7 +324,7 @@ class _HAMv3FMHead(_HAMv2FMHead):
 class SwinusHAMv3Timestral(nn.Module):
     """`swinus-ham-v3-209m`: Apache-2.0 Timestral-209M + 60-ch BoundaryNet + Known-Future Causal Encoder."""
 
-    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256):
+    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256, smooth_step_pos: bool = True):
         super().__init__()
         self.backbone = backbone
         self.hor_len = hor_len
@@ -328,7 +333,7 @@ class SwinusHAMv3Timestral(nn.Module):
         q_src = np.asarray(backbone.config.quantile_knots, dtype=np.float64)
         self.register_buffer("idx_q21", torch.tensor([int(np.argmin(np.abs(q_src - tq))) for tq in Q21_EXACT], dtype=torch.long))
         self.boundary_net = HAMv2BoundaryNet(n_ch=N_V2_IN_CH, recent_len=recent_len, d_model=d_refine)
-        self.head = _HAMv3FMHead(hor_len=hor_len, d_refine=d_refine)
+        self.head = _HAMv3FMHead(hor_len=hor_len, d_refine=d_refine, smooth_step_pos=smooth_step_pos)
 
     def forward(
         self,
@@ -379,7 +384,7 @@ class SwinusHAMv3Timestral(nn.Module):
 class SwinusHAMv3Chronos3DoRA(nn.Module):
     """`swinus-ham-v3-1.5b`: Chronos-3-Large 1.5B DoRA + Known-Future Causal Actuator Encoder."""
 
-    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256):
+    def __init__(self, backbone: nn.Module, hor_len: int, recent_len: int = 128, d_refine: int = 256, smooth_step_pos: bool = True):
         super().__init__()
         self.backbone = backbone
         self.hor_len = hor_len
@@ -388,7 +393,7 @@ class SwinusHAMv3Chronos3DoRA(nn.Module):
         q_src = np.asarray(backbone.chronos_config.quantiles, dtype=np.float64)
         self.register_buffer("idx_q21", torch.tensor([int(np.argmin(np.abs(q_src - tq))) for tq in Q21_EXACT], dtype=torch.long))
         self.boundary_net = HAMv2BoundaryNet(n_ch=N_V2_IN_CH, recent_len=recent_len, d_model=d_refine)
-        self.head = _HAMv3FMHead(hor_len=hor_len, d_refine=d_refine)
+        self.head = _HAMv3FMHead(hor_len=hor_len, d_refine=d_refine, smooth_step_pos=smooth_step_pos)
 
     def forward(
         self,
@@ -440,6 +445,7 @@ class SwinusHAMv3Edge(nn.Module):
         ark_kv_frac: float = 0.15,
         moe_experts: int = 8,
         moe_top_k: int = 2,
+        smooth_step_pos: bool = True,
     ):
         super().__init__()
         self.ctx_len = ctx_len
@@ -477,7 +483,10 @@ class SwinusHAMv3Edge(nn.Module):
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
-        self.hor_dec = HAMv2HorizonDecoder(hor_len=hor_len, d_model=d_model, n_heads=n_heads, n_queries=16, drop=drop)
+        self.hor_dec = HAMv2HorizonDecoder(
+            hor_len=hor_len, d_model=d_model, n_heads=n_heads, n_queries=16, drop=drop,
+            smooth_step_pos=smooth_step_pos,
+        )
         self.fut_ctrl_net = HAMv3FutureCtrlNet(d_model=d_model, n_ctrl=N_FUT_CTRL)
         self.event_head = nn.Linear(d_model + 16, 9)
         nn.init.zeros_(self.event_head.weight)
@@ -557,20 +566,24 @@ class SwinusHAMv3Edge(nn.Module):
         traj_k8 = (map_med[:, None, :] + sc_map[:, :, None] * tk_raw).clamp(TGT_LO[0], TGT_HI[0])
 
         h_s, h_m = min(30, self.hor_len), min(90, self.hor_len)
+        mmed_d = map_med.detach()
+        hr7_d = hr_q7.detach()
+        ecg7_d = ecg_q7.detach()
+        sh_d = hypo65_step_logits.detach()
         sh_max = torch.stack([
-            hypo65_step_logits[:, :h_s].amax(dim=1),
-            hypo65_step_logits[:, :h_m].amax(dim=1),
-            hypo65_step_logits.amax(dim=1),
+            sh_d[:, :h_s].amax(dim=1),
+            sh_d[:, :h_m].amax(dim=1),
+            sh_d.amax(dim=1),
         ], dim=-1).clamp(-6.0, 6.0)
         ev_anc = torch.cat([
             torch.stack([
                 (clean_last_map - 65.0) / 10.0,
                 (clean_last_map - 60.0) / 10.0,
                 sc_map.squeeze(-1) / 10.0,
-                (map_med.amin(dim=1) - clean_last_map) / 10.0,
-                (hr_q7[:, :, 3].amax(dim=1) - 110.0) / 15.0,
-                (50.0 - hr_q7[:, :, 3].amin(dim=1)) / 15.0,
-                (torch.abs(ecg_q7[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
+                (mmed_d.amin(dim=1) - clean_last_map) / 10.0,
+                (hr7_d[:, :, 3].amax(dim=1) - 110.0) / 15.0,
+                (50.0 - hr7_d[:, :, 3].amin(dim=1)) / 15.0,
+                (torch.abs(ecg7_d[:, :, 0, 3] - anchors8[:, 2:3]).amax(dim=1) - 0.10) / 0.10,
             ], dim=-1),
             mod_vec6,
             sh_max,
@@ -1062,6 +1075,11 @@ def eval_ham_v3_mode(
     t_grid = np.linspace(0.0, 1.0, H, dtype=np.float32)[None, :]
     med_chord = med[:, :1] * (1.0 - t_grid) + med[:, -1:] * t_grid
     res["med_curv_mmhg"] = round(float(np.median(np.max(np.abs(med - med_chord), axis=1))), 2)
+    if H >= 3:
+        mean_curve = med.mean(axis=0)
+        glitch = np.abs(mean_curve[1:-1] - 0.5 * (mean_curve[:-2] + mean_curve[2:]))
+        res["max_step_glitch_mmhg"] = round(float(glitch.max()), 3)
+        res["max_step_glitch_idx"] = int(np.argmax(glitch) + 1)
     if tk_l:
         tk_all = np.concatenate(tk_l, axis=0)
         tk_chord = tk_all[:, :, :1] * (1.0 - t_grid[:, None, :]) + tk_all[:, :, -1:] * t_grid[:, None, :]
@@ -1140,6 +1158,7 @@ def build_ham_v3_model(
     ark_kv_frac: float = 0.15,
     moe_experts: int = 8,
     moe_top_k: int = 2,
+    smooth_step_pos: bool = True,
 ) -> tuple[nn.Module, list[dict[str, Any]]]:
     if arch == "ham_v3_timestral":
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1147,7 +1166,7 @@ def build_ham_v3_model(
         from timestral import load_model
 
         base_ts = load_model(hf_repo, device="cpu", dtype=torch.float32, local_files_only=True)
-        model = SwinusHAMv3Timestral(backbone=base_ts, hor_len=hor_len, d_refine=d_model).to(device)
+        model = SwinusHAMv3Timestral(backbone=base_ts, hor_len=hor_len, d_refine=d_model, smooth_step_pos=smooth_step_pos).to(device)
         model.backbone.transformer.rope.rebuild_inv_freq()
         for p in model.backbone.parameters():
             p.requires_grad_(False)
@@ -1178,7 +1197,7 @@ def build_ham_v3_model(
         from chronos import BaseChronosPipeline
 
         pipe = BaseChronosPipeline.from_pretrained(hf_repo, device_map="cpu", dtype=torch.float32, local_files_only=True)
-        model = SwinusHAMv3Chronos3DoRA(backbone=pipe.model, hor_len=hor_len, d_refine=d_model).to(device)
+        model = SwinusHAMv3Chronos3DoRA(backbone=pipe.model, hor_len=hor_len, d_refine=d_model, smooth_step_pos=smooth_step_pos).to(device)
         for p in model.backbone.parameters():
             p.requires_grad_(False)
         blocks = model.backbone.encoder.block
@@ -1211,6 +1230,7 @@ def build_ham_v3_model(
             d_model=d_model, depth=depth, n_heads=n_heads, drop=drop,
             edge_mixer=edge_mixer, ark_kv_frac=ark_kv_frac,
             moe_experts=moe_experts, moe_top_k=moe_top_k,
+            smooth_step_pos=smooth_step_pos,
         ).to(device)
         return model, [{"named_params": list(model.named_parameters()), "group_tag": "head"}]
 
@@ -1220,6 +1240,7 @@ def build_ham_v3_model(
 def load_ham_v3_checkpoint(ckpt_path: Path, device: torch.device) -> nn.Module:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
+    use_smooth = any(k.endswith("hor_dec.step_pos_proj.weight") for k in ck["state_dict"].keys())
     mod, _ = build_ham_v3_model(
         arch=str(ck["arch"]),
         hf_repo=str(cfg.get("hf_repo", "mistralai/Timestral-209M")),
@@ -1240,6 +1261,7 @@ def load_ham_v3_checkpoint(ckpt_path: Path, device: torch.device) -> nn.Module:
         ark_kv_frac=float(cfg.get("ark_kv_frac", 0.15)),
         moe_experts=int(cfg.get("moe_experts", 8)),
         moe_top_k=int(cfg.get("moe_top_k", 2)),
+        smooth_step_pos=use_smooth,
     )
     mod.load_state_dict(ck["state_dict"], strict=False)
     for p in mod.parameters():
@@ -1469,7 +1491,7 @@ def main() -> None:
             sel_score = comp_bp - 0.15 * float(inv_c["r_antic_mid"]) - 0.15 * float(inv_c["r_antic_full"]) - 0.15 * max(0.0, float(inv_c["crps"]) - float(inv_p["crps"]))
             print(
                 f"  [VAL {args.model_name}@{step}] PAST_COMP={comp_bp:.4f} | "
-                f"INV_PAST(crps={inv_c['crps']:.4f} rA={inv_c['r_antic_mid']:.3f}/{inv_c['r_antic_full']:.3f} d8={inv_c['dir_acc_ge8_mid']:.3f} nadT={inv_c['nadir_t_mae_min']}m curv={inv_c.get('traj_curv_ratio',0):.2f}x) | "
+                f"INV_PAST(crps={inv_c['crps']:.4f} rA={inv_c['r_antic_mid']:.3f}/{inv_c['r_antic_full']:.3f} d8={inv_c['dir_acc_ge8_mid']:.3f} nadT={inv_c['nadir_t_mae_min']}m curv={inv_c.get('traj_curv_ratio',0):.2f}x glitch={inv_c.get('max_step_glitch_mmhg',0):.2f}) | "
                 f"INV_PLANNED(crps={inv_p['crps']:.4f} rA={inv_p['r_antic_mid']:.3f}/{inv_p['r_antic_full']:.3f} d8={inv_p['dir_acc_ge8_mid']:.3f} nadT={inv_p['nadir_t_mae_min']}m) | "
                 f"VIT={inv_v['crps']:.4f} CUFF={cuff['crps']:.4f} | CF={json.dumps(cf_res)}",
                 flush=True,
