@@ -32,6 +32,10 @@ from swinus_rhythms.models.swinus_ham_v2 import (
     SwinusHAMv2Dataset,
     load_ham_v2_checkpoint,
 )
+from swinus_rhythms.models.swinus_ham_v3 import (
+    SwinusHAMv3Dataset,
+    load_ham_v3_checkpoint,
+)
 from swinus_rhythms.splits import EvaluationGate
 
 
@@ -65,16 +69,37 @@ def audit_model_lag(
 ) -> dict[str, Any]:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
-    is_v2 = (str(ck.get("schema", "")) == "unified_v4_causal") or str(ck.get("arch", "")).startswith("ham_v2_")
+    is_v3 = (str(ck.get("schema", "")) == "unified_v4_causal_v3") or str(ck.get("arch", "")).startswith("ham_v3_")
+    is_v2 = is_v3 or (str(ck.get("schema", "")) == "unified_v4_causal") or str(ck.get("arch", "")).startswith("ham_v2_")
     ctx_len = int(cfg["ctx_len"])
     hor_len = int(cfg["hor_len"])
     octx = int(origin_ctx_len or cfg.get("origin_ctx_len") or ctx_len)
     cuff_int = int(cfg.get("cuff_interval_steps", 90))
-    model = load_ham_v2_checkpoint(ckpt_path, device) if is_v2 else load_ham_teacher_checkpoint(ckpt_path, device)
+    model = (
+        load_ham_v3_checkpoint(ckpt_path, device)
+        if is_v3
+        else (load_ham_v2_checkpoint(ckpt_path, device) if is_v2 else load_ham_teacher_checkpoint(ckpt_path, device))
+    )
 
     gate = EvaluationGate(test_locked=True)
     stride = max(1, int(round((roll_step_min * 60) / cadence_s)))
-    if is_v2:
+    if is_v3:
+        eff_mode = "inv_causal" if mode == "auto" else mode
+        ds = SwinusHAMv3Dataset(
+            store_dir=store_dir,
+            split="val",
+            ctx_len=ctx_len,
+            origin_ctx_len=octx,
+            hor_len=hor_len,
+            stride=stride,
+            max_origins_per_rec=180,
+            mode=eff_mode,
+            cuff_interval_steps=cuff_int,
+            return_pair=False,
+            gate=gate,
+            seed=2026,
+        )
+    elif is_v2:
         eff_mode = "inv_causal" if mode == "auto" else mode
         ds = SwinusHAMv2Dataset(
             store_dir=store_dir,
@@ -146,14 +171,22 @@ def audit_model_lag(
             a8 = torch.stack([b["anchors8"] for b in sub]).to(device)
             mc = torch.stack([b["mode_cuff"] for b in sub]).to(device)
             dt = torch.stack([b["dt_cuff"] for b in sub]).to(device)
-            if is_v2:
+            if is_v3:
                 x_in = torch.stack([b["x44"] for b in sub]).to(device)
                 mv = torch.stack([b["mod_vec6"] for b in sub]).to(device)
+                fc = torch.stack([b["fut_ctrl"] for b in sub]).to(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    out = model(x_in, mv, a8, mc, dt, fut_ctrl=fc)
+            elif is_v2:
+                x_in = torch.stack([b["x44"] for b in sub]).to(device)
+                mv = torch.stack([b["mod_vec6"] for b in sub]).to(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    out = model(x_in, mv, a8, mc, dt)
             else:
                 x_in = torch.stack([b["x24"] for b in sub]).to(device)
                 mv = torch.stack([b["mod_vec"] for b in sub]).to(device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                out = model(x_in, mv, a8, mc, dt)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    out = model(x_in, mv, a8, mc, dt)
             q21 = out["q21"].float().cpu().numpy()
             ev = torch.sigmoid(out["event_logits"].float()).cpu().numpy()
             k1 = i0 + len(sub)
@@ -364,7 +397,7 @@ def audit_model_lag(
 
     return {
         "model": ckpt_path.stem.replace("_best", ""),
-        "schema": "unified_v4_causal" if is_v2 else "unified_v3_ham",
+        "schema": "unified_v4_causal_v3" if is_v3 else ("unified_v4_causal" if is_v2 else "unified_v3_ham"),
         "eval_mode": eff_mode,
         "cadence_s": cadence_s,
         "ctx_len": ctx_len,
