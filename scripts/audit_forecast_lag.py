@@ -65,6 +65,7 @@ def audit_model_lag(
     roll_step_min: int = 1,
     origin_ctx_len: int | None = None,
     mode: str = "auto",
+    cohort: str = "all",
     device: torch.device = torch.device("cpu"),
 ) -> dict[str, Any]:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -135,10 +136,17 @@ def audit_model_lag(
     for idx in range(len(ds.origins)):
         r, t = int(ds.origins[idx, 0]), int(ds.origins[idx, 1])
         rec_to_idxs.setdefault(r, []).append((t, idx))
-    chosen_recs = sorted(
-        [r for r, lst in rec_to_idxs.items() if len(lst) >= 20],
-        key=lambda r: -len(rec_to_idxs[r]),
-    )[:max_records]
+    cand_recs = [r for r, lst in rec_to_idxs.items() if len(lst) >= 20]
+    if cohort == "or_drugs" and getattr(ds, "n_ch_store", 0) >= 44 and hasattr(ds, "offsets") and hasattr(ds, "series"):
+        drug_cols = [24, 25, 26, 27, 28, 29, 31, 32, 33]
+        or_recs = []
+        for r in cand_recs:
+            a, b = int(ds.offsets[r]), int(ds.offsets[r + 1])
+            seg = np.asarray(ds.series[a:b, drug_cols], dtype=np.float32)
+            if seg.shape[0] > 0 and float(np.isfinite(seg).any(axis=1).mean()) >= 0.05:
+                or_recs.append(r)
+        cand_recs = or_recs
+    chosen_recs = sorted(cand_recs, key=lambda r: -len(rec_to_idxs[r]))[:max_records]
 
     eval_idxs: list[int] = []
     rec_slices: list[tuple[int, int, int, list[int]]] = []
@@ -399,6 +407,7 @@ def audit_model_lag(
         "model": ckpt_path.stem.replace("_best", ""),
         "schema": "unified_v4_causal_v3" if is_v3 else ("unified_v4_causal" if is_v2 else "unified_v3_ham"),
         "eval_mode": eff_mode,
+        "cohort": cohort,
         "cadence_s": cadence_s,
         "ctx_len": ctx_len,
         "origin_ctx_len": octx,
@@ -420,6 +429,7 @@ def main() -> None:
     ap.add_argument("--max-records", type=int, default=80)
     ap.add_argument("--origin-ctx-len", type=int, default=0)
     ap.add_argument("--mode", type=str, default="auto")
+    ap.add_argument("--cohort", choices=("all", "or_drugs"), default="all")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
@@ -432,6 +442,7 @@ def main() -> None:
         roll_step_min=args.roll_step_min,
         origin_ctx_len=(args.origin_ctx_len or None),
         mode=args.mode,
+        cohort=args.cohort,
         device=dev,
     )
     print(json.dumps(res, indent=2), flush=True)
