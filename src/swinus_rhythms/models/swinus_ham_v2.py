@@ -367,6 +367,13 @@ class HAMv2HorizonDecoder(nn.Module):
         self.aux5_q7_step = nn.Linear(d_model, 5 * 7)
         self.hypo65_step_head = nn.Linear(d_model, 1)
         self.nadir_step_head = nn.Linear(d_model, 1)
+        # K=8 coherent joint trajectory scenarios (trained with proper multivariate Energy Score
+        # to eliminate straight-line marginal-median phase cancellation & preserve real curvature!)
+        self.traj_k8_step = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Linear(d_model, 8),
+        )
 
         self.register_buffer("L_cumsum_21", torch.tril(torch.ones(21, 21, dtype=torch.float32)).T)
         self.register_buffer("L_cumsum_7", torch.tril(torch.ones(7, 7, dtype=torch.float32)).T)
@@ -495,6 +502,8 @@ class _HAMv2FMHead(nn.Module):
         ], dim=-1)
         hypo65_step_logits = cdf_step_logit + self.hypo65_step_fuse(step_ctx).squeeze(-1)
         nadir_logits = (-(map_med - clean_last_map[:, None]) / 4.0) + self.nadir_step_fuse(step_ctx).squeeze(-1)
+        tk_raw = self.hor_dec.traj_k8_step(h_step).transpose(1, 2)  # [B, 8, H]
+        traj_k8 = (map_med[:, None, :] + sc_map[:, :, None] * tk_raw).clamp(TGT_LO[0], TGT_HI[0])
 
         # 9 clinical alerts anchored to BOTH quantile CDF AND step-hazard peak!
         h_s, h_m = min(30, H), min(90, H)
@@ -534,6 +543,7 @@ class _HAMv2FMHead(nn.Module):
             "clean_last_map": clean_last_map,
             "hypo65_step_logits": hypo65_step_logits,
             "nadir_logits": nadir_logits,
+            "traj_k8": traj_k8,
             "event_logits": event_logits,
             "hypo_logits": event_logits[:, :6],
         }
@@ -747,6 +757,8 @@ class SwinusHAMv2Edge(nn.Module):
         cdf_step_logit = torch.log(p_cdf_step / (1.0 - p_cdf_step)).to(hs.dtype)
         hypo65_step_logits = cdf_step_logit + self.hor_dec.hypo65_step_head(hs).squeeze(-1)
         nadir_logits = (-(map_med - clean_last_map[:, None]) / 4.0) + self.hor_dec.nadir_step_head(hs).squeeze(-1)
+        tk_raw = self.hor_dec.traj_k8_step(hs).transpose(1, 2)  # [B, 8, H]
+        traj_k8 = (map_med[:, None, :] + sc_map[:, :, None] * tk_raw).clamp(TGT_LO[0], TGT_HI[0])
 
         h_s, h_m = min(30, self.hor_len), min(90, self.hor_len)
         sh_max = torch.stack([
@@ -768,11 +780,11 @@ class SwinusHAMv2Edge(nn.Module):
             sh_max,
         ], dim=-1)
         event_logits = _ham_cdf_event_priors(map_q21, hr_q7, ecg_q7[:, :, 0, :], anchors8[:, 2], self.hor_len) + self.event_head(torch.cat([glob, ev_anc], dim=-1))
-        return map_q21, sbp_med, dbp_med, hr_q7, ecg_q7, event_logits, hypo65_step_logits, nadir_logits
+        return map_q21, sbp_med, dbp_med, hr_q7, ecg_q7, event_logits, hypo65_step_logits, nadir_logits, traj_k8
 
     def forward(self, x44: Tensor, mod_vec6: Tensor, anchors8: Tensor, mode_cuff: Tensor, dt_cuff: Tensor) -> dict[str, Tensor]:
         _, _, _, _, tgt_sc6, clean_last_map = _compute_ham44_anchor_scale_and_precursors(x44, anchors8)
-        map_q21, sbp_med, dbp_med, hr_q7, ecg_q7, event_logits, hypo65_step_logits, nadir_logits = self.forward_onnx_tensors(
+        map_q21, sbp_med, dbp_med, hr_q7, ecg_q7, event_logits, hypo65_step_logits, nadir_logits, traj_k8 = self.forward_onnx_tensors(
             x44, mod_vec6, anchors8, mode_cuff, dt_cuff
         )
         return {
@@ -787,6 +799,7 @@ class SwinusHAMv2Edge(nn.Module):
             "clean_last_map": clean_last_map,
             "hypo65_step_logits": hypo65_step_logits,
             "nadir_logits": nadir_logits,
+            "traj_k8": traj_k8,
             "event_logits": event_logits,
             "hypo_logits": event_logits[:, :6],
         }
@@ -1253,6 +1266,39 @@ def _ham_v2_antilag_loss(
     l_timing = l_step_bce + l_nadir_emd + l_nadir_val + 0.35 * l_consist
     l_antilag = l_delta + 0.55 * l_antic + 0.45 * l_slope
 
+    # 6. PROPER MULTIVARIATE ENERGY SCORE OVER K=8 JOINT TRAJECTORIES (Level + Multi-Scale Velocity!)
+    #    Mathematically destroys flat straight lines & forces realistic 12-25 mmHg curved trajectories!
+    l_energy = torch.zeros((), device=y6.device)
+    if "traj_k8" in out:
+        tk = out["traj_k8"].float()  # [B, 8, H]
+        K = tk.shape[1]
+        sc_e = out["scale"].detach().float().clamp_min(4.0)[:, None, None]
+        valid_b = m_map.sum(dim=1) >= max(4, H // 2)
+        if valid_b.sum() >= 2:
+            mw = m_map[valid_b]  # [Bv, H]
+            m_norm = mw.sum(dim=1).clamp_min(1.0)
+            yt_n = ((y_map[valid_b] - last_map[valid_b, None]) / sc_e[valid_b, 0]) * mw
+            yp_n = ((tk[valid_b] - last_map[valid_b, None, None]) / sc_e[valid_b]) * mw[:, None, :]
+            # Level Energy Score: E||X - Y||_2 - 0.5 E||X - X'||_2
+            d_xy = torch.sqrt(((yp_n - yt_n[:, None, :]) ** 2).sum(dim=-1) / m_norm[:, None] + 1e-4).mean(dim=1)
+            diff_xx = yp_n[:, :, None, :] - yp_n[:, None, :, :]
+            d_xx = torch.sqrt((diff_xx * diff_xx).sum(dim=-1) / m_norm[:, None, None] + 1e-4)
+            eye = torch.eye(K, device=y6.device, dtype=torch.bool)[None, :, :]
+            d_xx_off = d_xx.masked_fill(eye, 0.0).sum(dim=(1, 2)) / float(K * (K - 1))
+            es_lvl = (d_xy - 0.5 * d_xx_off).mean()
+
+            # Velocity/Curvature Energy Score on stride w = H // 6 (~5m on 10s, ~10m on 1m)!
+            wv = max(2, H // 6)
+            mv = mw[:, wv:] * mw[:, :-wv]
+            mv_norm = mv.sum(dim=1).clamp_min(1.0)
+            vt_n = (yt_n[:, wv:] - yt_n[:, :-wv]) * mv
+            vp_n = (yp_n[:, :, wv:] - yp_n[:, :, :-wv]) * mv[:, None, :]
+            dv_xy = torch.sqrt(((vp_n - vt_n[:, None, :]) ** 2).sum(dim=-1) / mv_norm[:, None] + 1e-4).mean(dim=1)
+            dv_xx = torch.sqrt(((vp_n[:, :, None, :] - vp_n[:, None, :, :]) ** 2).sum(dim=-1) / mv_norm[:, None, None] + 1e-4)
+            dv_xx_off = dv_xx.masked_fill(eye, 0.0).sum(dim=(1, 2)) / float(K * (K - 1))
+            es_vel = (dv_xy - 0.5 * dv_xx_off).mean()
+            l_energy = (es_lvl + 0.8 * es_vel).clamp_min(0.0)
+
     total = (
         l_map
         + l_shape
@@ -1264,6 +1310,7 @@ def _ham_v2_antilag_loss(
         + 0.18 * l_ev_rank
         + float(antilag_w) * l_antilag
         + float(timing_w) * l_timing
+        + 0.30 * l_energy
     )
 
     kd_val = 0.0
@@ -1305,7 +1352,7 @@ def eval_ham_v2_mode(
 ) -> dict[str, Any]:
     model.eval()
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
-    q7_l, sbp_l, dbp_l, hr7_l, ecg7_l, ev_l, stp_l, nad_l = [], [], [], [], [], [], [], []
+    q7_l, sbp_l, dbp_l, hr7_l, ecg7_l, ev_l, stp_l, nad_l, tk_l = [], [], [], [], [], [], [], [], []
     ym_l, mm_l, ybp_l, mbp_l, yhr_l, mhr_l, yecg_l, mecg_l, evy_l, evm_l, anc_l, rmean_l, pid_l = (
         [], [], [], [], [], [], [], [], [], [], [], [], [],
     )
@@ -1342,6 +1389,8 @@ def eval_ham_v2_mode(
         ev_l.append(torch.sigmoid(out["event_logits"].float()).cpu().numpy())
         stp_l.append(torch.sigmoid(out["hypo65_step_logits"].float()).cpu().numpy())
         nad_l.append(out["nadir_logits"].float().cpu().numpy())
+        if "traj_k8" in out:
+            tk_l.append(out["traj_k8"].float().cpu().numpy())
 
         ym_l.append(b["y_6"][:, :, 0].numpy())
         mm_l.append(b["y_6_mask"][:, :, 0].numpy())
@@ -1431,6 +1480,25 @@ def eval_ham_v2_mode(
     res["nadir_t_mae_min"] = round(float(np.mean(nad_errs)), 2) if nad_errs else None
     res["cross65_q25_t_mae_min"] = round(float(np.mean(c65_q25_errs)), 2) if c65_q25_errs else None
     res["n_hypo_onset_ep"] = len(nad_errs)
+    # Trajectory curvature recovery vs real patient chord deviation (target ~0.6-1.0x vs 0.15x straight line!)
+    t_grid = np.linspace(0.0, 1.0, H, dtype=np.float32)[None, :]
+    med_chord = med[:, :1] * (1.0 - t_grid) + med[:, -1:] * t_grid
+    med_curv = float(np.median(np.max(np.abs(med - med_chord), axis=1)))
+    real_curvs = []
+    for i in range(0, len(ym), max(1, len(ym) // 500)):
+        if (mm[i] > 0.5).mean() > 0.85:
+            yi = ym[i]
+            ch = yi[0] * (1.0 - t_grid[0]) + yi[-1] * t_grid[0]
+            real_curvs.append(float(np.max(np.abs(yi - ch)[mm[i] > 0.5])))
+    real_curv = float(np.median(real_curvs)) if real_curvs else 10.0
+    res["med_curv_mmhg"] = round(med_curv, 2)
+    res["real_curv_mmhg"] = round(real_curv, 2)
+    if tk_l:
+        tk_all = np.concatenate(tk_l, axis=0)  # [N, 8, H]
+        tk_chord = tk_all[:, :, :1] * (1.0 - t_grid[:, None, :]) + tk_all[:, :, -1:] * t_grid[:, None, :]
+        tk_curv = float(np.median(np.max(np.abs(tk_all - tk_chord), axis=2)))
+        res["traj_k8_curv_mmhg"] = round(tk_curv, 2)
+        res["traj_curv_ratio"] = round(tk_curv / max(real_curv, 1.0), 3)
     return res
 
 

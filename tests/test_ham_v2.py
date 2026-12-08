@@ -48,6 +48,7 @@ class TestHAMv2(unittest.TestCase):
         self.assertEqual(tuple(out["q21"].shape), (B, H, 21))
         self.assertEqual(tuple(out["hypo65_step_logits"].shape), (B, H))
         self.assertEqual(tuple(out["nadir_logits"].shape), (B, H))
+        self.assertEqual(tuple(out["traj_k8"].shape), (B, 8, H))
         # Strict non-crossing quantiles + SBP > MAP > DBP
         self.assertTrue(bool((out["q21"][:, :, 1:] >= out["q21"][:, :, :-1] - 1e-5).all()))
         self.assertTrue(bool((out["sbp_med"] > out["q21"][:, :, 10]).all()))
