@@ -122,7 +122,7 @@ def _read_1hz(vf, trk: str, dur_s: int, lo: float, hi: float) -> np.ndarray | No
 
 
 def _download_vital(s3_key: str, dst: Path, retries: int = 3) -> None:
-    url = f"{S3_BASE}/{urllib.parse.quote(s3_key, safe='/')}"
+    url = f"{S3_BASE.rstrip('/')}/{urllib.parse.quote(s3_key.lstrip('/'), safe='/')}"
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
