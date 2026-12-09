@@ -648,6 +648,7 @@ class SwinusHAMv3Dataset(SwinusHAMv2Dataset):
         origin_ctx_len: int | None = None,
         return_pair: bool = False,
         pair_shifts: tuple[int, ...] = (18, 30, 45),
+        past_only_prob: float = 0.65,
         gate: EvaluationGate | None = None,
         seed: int = 2026,
     ):
@@ -659,6 +660,7 @@ class SwinusHAMv3Dataset(SwinusHAMv2Dataset):
         )
         self.return_pair = bool(return_pair and self.is_train)
         self.pair_shifts = tuple(int(s) for s in pair_shifts)
+        self.past_only_prob = float(min(max(past_only_prob, 0.0), 1.0))
 
     def _build_single_item(
         self,
@@ -750,7 +752,9 @@ class SwinusHAMv3Dataset(SwinusHAMv2Dataset):
             pol = forced_fut_policy
             if pol is None:
                 rf = float(np.random.rand())
-                pol = "past_only" if rf < 0.40 else ("planned_full" if rf < 0.75 else "planned_partial")
+                p_past = self.past_only_prob
+                p_full = p_past + 0.58 * (1.0 - p_past)
+                pol = "past_only" if rf < p_past else ("planned_full" if rf < p_full else "planned_partial")
             if pol == "past_only":
                 fut_ctrl[:] = np.nan
                 if float(np.random.rand()) < 0.30:
@@ -859,7 +863,9 @@ class SwinusHAMv3Dataset(SwinusHAMv2Dataset):
         r = float(np.random.rand())
         eff = "inv_causal" if r < 0.55 else ("cuff_ecg" if r < 0.78 else ("bp_no_ecg" if r < 0.92 else "minimal_ward"))
         rf = float(np.random.rand())
-        fpol = "past_only" if rf < 0.42 else ("planned_full" if rf < 0.76 else "planned_partial")
+        p_past = self.past_only_prob
+        p_full = p_past + 0.58 * (1.0 - p_past)
+        fpol = "past_only" if rf < p_past else ("planned_full" if rf < p_full else "planned_partial")
         item_a = self._build_single_item(rec_i, t_a, idx, forced_eff_mode=eff, forced_fut_policy=fpol)
         item_b = self._build_single_item(rec_i, t_b, idx + 1, forced_eff_mode=eff, forced_fut_policy=fpol)
         return {"a": item_a, "b": item_b, "pair_valid": torch.tensor(pair_ok, dtype=torch.float32)}
@@ -1327,7 +1333,8 @@ def main() -> None:
     ap.add_argument("--calib-w", type=float, default=0.08)
     ap.add_argument("--antilag-w", type=float, default=0.50)
     ap.add_argument("--timing-w", type=float, default=0.40)
-    ap.add_argument("--phase-w", type=float, default=0.65, help="Weight on paired rolling phase-alignment & anti-echo loss!")
+    ap.add_argument("--phase-w", type=float, default=0.25, help="Weight on paired rolling phase-alignment & anti-echo loss!")
+    ap.add_argument("--past-only-prob", type=float, default=0.65, help="Fraction of training batches strictly past-only (closes past-only CRPS gap vs HAM-v2!)")
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
 
@@ -1343,7 +1350,7 @@ def main() -> None:
         origin_ctx_len=(args.origin_ctx_len or args.ctx_len), hor_len=args.hor_len,
         stride=args.train_stride, max_origins_per_rec=args.train_max_origins_per_rec,
         mode="any_subset", cuff_interval_steps=args.cuff_interval_steps,
-        return_pair=True, pair_shifts=pair_shifts, gate=gate, seed=args.seed,
+        return_pair=True, pair_shifts=pair_shifts, past_only_prob=args.past_only_prob, gate=gate, seed=args.seed,
     )
     w_tr = ds_tr.patient_importance_weights()
     sampler = WeightedRandomSampler(torch.from_numpy(w_tr), num_samples=max(len(ds_tr), args.batch_pairs * 16), replacement=True)

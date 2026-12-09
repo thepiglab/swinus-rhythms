@@ -1353,6 +1353,15 @@ def _ham_v2_antilag_loss(
             es_vel = (dv_xy - 0.5 * dv_xx_off).mean()
             l_energy = (es_lvl + 0.8 * es_vel).clamp_min(0.0)
 
+    # 7. Hinged 1-step patch-seam kink guard: ZERO gradient on smooth curved trajectories
+    #    (|second-diff| <= 0.40 mmHg), gently irons out only 1-step FM output-patch boundary seams!
+    if H >= 3:
+        kink_med = torch.abs(med[:, 1:-1] - 0.5 * (med[:, :-2] + med[:, 2:]))
+        kink_q25 = torch.abs(q25[:, 1:-1] - 0.5 * (q25[:, :-2] + q25[:, 2:]))
+        l_kink = 0.5 * (F.relu(kink_med - 0.40).mean() + F.relu(kink_q25 - 0.40).mean())
+    else:
+        l_kink = torch.zeros((), device=y6.device)
+
     total = (
         l_map
         + l_shape
@@ -1365,6 +1374,7 @@ def _ham_v2_antilag_loss(
         + float(antilag_w) * l_antilag
         + float(timing_w) * l_timing
         + 0.30 * l_energy
+        + 0.08 * l_kink
     )
 
     kd_val = 0.0
