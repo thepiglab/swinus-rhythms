@@ -1294,6 +1294,7 @@ def main() -> None:
     ap.add_argument("--hf-repo", type=str, default="mistralai/Timestral-209M")
     ap.add_argument("--init-from-v2-ckpt", type=Path, default=None, help="Warm-start from matching HAM-v2 checkpoint!")
     ap.add_argument("--teacher-ckpt", type=Path, default=None)
+    ap.add_argument("--teacher-ctx-len", type=int, default=0, help="Optional longer context length fed to teacher during distillation (0 = same as --ctx-len)")
     ap.add_argument("--kd-weight", type=float, default=0.50)
     ap.add_argument("--cadence-s", type=int, default=10)
     ap.add_argument("--ctx-len", type=int, default=1440)
@@ -1345,8 +1346,9 @@ def main() -> None:
     gate = EvaluationGate(test_locked=True)
 
     pair_shifts = (18, 30, 45) if args.cadence_s == 10 else ((5, 10, 15) if args.hor_len <= 60 else (15, 30, 45))
+    train_ctx_len = max(int(args.ctx_len), int(args.teacher_ctx_len)) if args.teacher_ckpt is not None else int(args.ctx_len)
     ds_tr = SwinusHAMv3Dataset(
-        store_dir=args.store_dir, split="train", ctx_len=args.ctx_len,
+        store_dir=args.store_dir, split="train", ctx_len=train_ctx_len,
         origin_ctx_len=(args.origin_ctx_len or args.ctx_len), hor_len=args.hor_len,
         stride=args.train_stride, max_origins_per_rec=args.train_max_origins_per_rec,
         mode="any_subset", cuff_interval_steps=args.cuff_interval_steps,
@@ -1431,11 +1433,13 @@ def main() -> None:
         for _ in range(args.grad_accum):
             b = {k: v.to(device, non_blocking=True) for k, v in _next().items()}
             t_out = None
+            x44_stu = b["x44"][:, :, -args.ctx_len :] if b["x44"].shape[-1] > args.ctx_len else b["x44"]
+            dt_cuff_stu = b["dt_cuff"].clamp(max=float(args.ctx_len)) if b["x44"].shape[-1] > args.ctx_len else b["dt_cuff"]
             if teacher is not None:
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     t_out = teacher(b["x44"], b["mod_vec6"], b["anchors8"], b["mode_cuff"], b["dt_cuff"], fut_ctrl=b["fut_ctrl"])
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                out = model(b["x44"], b["mod_vec6"], b["anchors8"], b["mode_cuff"], b["dt_cuff"], fut_ctrl=b["fut_ctrl"])
+                out = model(x44_stu, b["mod_vec6"], b["anchors8"], b["mode_cuff"], dt_cuff_stu, fut_ctrl=b["fut_ctrl"])
                 loss_v2, parts_last = _ham_v2_antilag_loss(
                     out, b, calib_w=args.calib_w, antilag_w=args.antilag_w, timing_w=args.timing_w,
                     teacher_out=t_out, kd_weight=(args.kd_weight if teacher is not None else 0.0),
