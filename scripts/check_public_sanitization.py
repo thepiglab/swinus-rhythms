@@ -49,7 +49,14 @@ GENERIC_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "gpu_count_or_hardware_allocation",
         re.compile(
-            r"\b(?:[2-9]|\d{2,})\s*(?:x\s*)?(?:gpus?|b200s?|rtx\s*6000s?|rtx6000s?|a100s?|h100s?|l4s?)\b",
+            r"\b(?:[1-9]\d*)\s*(?:x\s*)?(?:gpus?|b200s?|rtx\s*6000s?|rtx6000s?|a100s?|h100s?|h200s?|l4s?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "specific_gpu_hardware_model",
+        re.compile(
+            r"\b(?:b200|rtx\s*pro\s*6000|rtx\s*6000|rtx6000|h100|h200|a100|v100|a10g|l40s?)\b",
             re.IGNORECASE,
         ),
     ),

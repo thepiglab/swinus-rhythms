@@ -1,0 +1,101 @@
+{
+  "model_name": "swinus-ham-v3-1p5b-10s-flagship",
+  "arch": "ham_v3_chronos3_dora",
+  "schema": "unified_v4_causal_v3",
+  "test_locked": true,
+  "source": "parsed_from_training_val_log_checkpoint_step_1200",
+  "best_step": 1200,
+  "best_comp_bp": 4.3209,
+  "config": {
+    "store_dir": "store_10s",
+    "hf_repo": "amazon/chronos-3-large",
+    "cadence_s": 10,
+    "ctx_len": 1440,
+    "origin_ctx_len": 360,
+    "hor_len": 180,
+    "train_stride": 12,
+    "val_stride": 90,
+    "cuff_interval_steps": 90,
+    "train_last_layers": 4,
+    "dora_rank": 32,
+    "dora_scope": "all",
+    "anchor_wd": 1.0,
+    "optimizer": "cautious_normuon",
+    "muon_lr_mult": 1.5,
+    "phase_w": 0.25,
+    "past_only_prob": 0.65,
+    "steps": 1500,
+    "total_params_m": 1549.0,
+    "trainable_params_m": 214.79,
+    "train_origins": 235779
+  },
+  "best_val_summary": {
+    "step": 1200,
+    "comp_bp_past_only": 4.3209,
+    "inv_causal": {
+      "crps": 4.1182,
+      "r_antic_mid": 0.265,
+      "r_antic_full": 0.296,
+      "dir_acc_ge8_mid": 0.782,
+      "nadir_t_mae_min": 7.59,
+      "traj_curv_ratio": 0.96,
+      "max_step_glitch_mmhg": 0.72
+    },
+    "inv_planned": {
+      "crps": 3.9152,
+      "r_antic_mid": 0.38,
+      "r_antic_full": 0.438,
+      "dir_acc_ge8_mid": 0.816,
+      "nadir_t_mae_min": 6.77
+    },
+    "inv_vitals_only": {
+      "crps": 4.1751
+    },
+    "cuff_ecg": {
+      "crps": 4.6249
+    }
+  },
+  "pharmacodynamic_counterfactuals": {
+    "cf_pressor_plus6_dmap_mmhg": -2.939,
+    "cf_propofol_ct_plus2p5_dmap_mmhg": -8.345,
+    "cf_insp_agent_plus1p5_dmap_mmhg": -8.019
+  },
+  "val_history_summary": [
+    {
+      "step": 300,
+      "comp_bp_past_only": 4.5326,
+      "inv_past_crps": 4.2912,
+      "inv_planned_crps": 4.155,
+      "vitals_crps": 4.318,
+      "cuff_crps": 4.8946,
+      "max_step_glitch_mmhg": 0.33
+    },
+    {
+      "step": 600,
+      "comp_bp_past_only": 4.4574,
+      "inv_past_crps": 4.2098,
+      "inv_planned_crps": 4.026,
+      "vitals_crps": 4.2528,
+      "cuff_crps": 4.8289,
+      "max_step_glitch_mmhg": 0.48
+    },
+    {
+      "step": 900,
+      "comp_bp_past_only": 4.3553,
+      "inv_past_crps": 4.1545,
+      "inv_planned_crps": 3.9894,
+      "vitals_crps": 4.2172,
+      "cuff_crps": 4.6565,
+      "max_step_glitch_mmhg": 0.65
+    },
+    {
+      "step": 1200,
+      "comp_bp_past_only": 4.3209,
+      "inv_past_crps": 4.1182,
+      "inv_planned_crps": 3.9152,
+      "vitals_crps": 4.1751,
+      "cuff_crps": 4.6249,
+      "max_step_glitch_mmhg": 0.72
+    }
+  ]
+}
